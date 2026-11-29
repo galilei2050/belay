@@ -8,14 +8,17 @@ as much as its JSON.
 import importlib.util
 import json
 import os
+import select
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
 SCRIPT = Path(__file__).parent.parent / "scripts" / "ci.py"
+LIVE_READ_S = 20
 
 # `gh` answers from FAKE_GH_JSON / FAKE_GH_EXIT, and appends its argv to FAKE_GH_LOG so a test can
 # assert which gh call the script actually made (a `wait` that never watches would pass otherwise).
@@ -112,6 +115,25 @@ def cloud_build(status, trigger="backend-deployment", build_id="c1f00931-e877-4a
     }
 
 
+def launch(command: tuple[str, ...], env: dict[str, str], marker: str) -> subprocess.CompletedProcess[str]:
+    """Run to exit, or — given a `marker` — read the live stdout pipe until it arrives, then kill.
+
+    A killed process carries a negative exit code; its stdout is what was read by then.
+    """
+    if not marker:
+        return subprocess.run(command, capture_output=True, text=True, env=env, check=False)  # noqa: S603
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, env=env)  # noqa: S603
+    assert proc.stdout is not None
+    out = b""
+    deadline = time.monotonic() + LIVE_READ_S
+    while marker.encode() not in out and proc.poll() is None and time.monotonic() < deadline:
+        if select.select([proc.stdout], [], [], 0.1)[0]:
+            out += os.read(proc.stdout.fileno(), 4096)
+    proc.kill()
+    proc.wait()
+    return subprocess.CompletedProcess(command, proc.returncode, out.decode())
+
+
 class Ran(NamedTuple):
     """One `ci.py` run: what it exited with, what it printed, and which CLI calls it made."""
 
@@ -164,6 +186,7 @@ def ci(tmp_path):
         builds_region="",
         compute_region="us-central1",
         appear=0,
+        stop_after="",
     ) -> Ran:
         if not gcloud:
             (bindir / "gcloud").unlink()
@@ -191,9 +214,7 @@ def ci(tmp_path):
             # spend two minutes waiting for a check or a build it never stubbed.
             "PR_FLOW_APPEAR_S": str(appear),
         }
-        result = subprocess.run(  # noqa: S603
-            (sys.executable, str(SCRIPT), *args), capture_output=True, text=True, env=env, check=False
-        )
+        result = launch((sys.executable, str(SCRIPT), *args), env, stop_after)
         calls = log.read_text().splitlines() if log.exists() else []
         return Ran(result.returncode, result.stdout, calls)
 
@@ -280,6 +301,15 @@ def test_green_checks_point_at_the_merge_watch(ci):
     """Green CI is where an agent stops, so the green verdict itself has to name the next link."""
     _, out, _ = ci("status", checks=[check("test", "pass")])
     assert "merged" in out
+
+
+def test_ship_prints_each_stage_while_it_is_still_waiting(ci):
+    """Observed for real: `ship` in the background with stdout in a file showed nothing for the
+    hour MERGE waits — block-buffered output reaches the file only when the process exits."""
+    code, out, _ = ci("ship", checks=[check("test", "pass")], pull=pr("OPEN"), stop_after="── MERGE ──")
+    assert code < 0  # killed while still polling the merge, not exited on its own
+    assert "GREEN" in out
+    assert "── MERGE ──" in out
 
 
 def test_merged_reports_the_merge_commit_and_the_deploy_as_the_next_step(ci):

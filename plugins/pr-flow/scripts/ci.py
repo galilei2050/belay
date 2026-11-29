@@ -46,7 +46,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+if TYPE_CHECKING:
+    import io
 
 GH = shutil.which("gh")
 # Optional, unlike `gh`: a repo whose deploy runs in Actions never needs it, so its absence is an
@@ -729,6 +732,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     """Entry point: dispatch the verb, return its exit code."""
+    # `ship` runs in the background with stdout in a file, where Python block-buffers: every stage
+    # header and verdict would sit unseen for the hour the MERGE stage can wait.
+    cast("io.TextIOWrapper", sys.stdout).reconfigure(line_buffering=True)
     args = parse_args(argv)
     return VERBS[args.command](args)
 
