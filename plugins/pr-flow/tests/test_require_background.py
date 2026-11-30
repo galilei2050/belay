@@ -60,14 +60,14 @@ def test_every_blocking_verb_is_denied_in_the_foreground(gate, verb):
 
 
 def test_the_reason_names_the_verb_that_was_denied(gate):
-    output = gate(f"{CI} ship --region us-central1")
+    output = gate(f"{CI} wait-deploy --region us-central1")
     assert output is not None
-    assert "ci.py ship" in output["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "ci.py wait-deploy" in output["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 def test_the_same_call_in_the_background_is_allowed(gate):
     """The point of the hook is the mechanism, not the command — backgrounded, it must pass."""
-    assert gate(f"{CI} ship", background=True) is None
+    assert gate(f"{CI} wait-ci", background=True) is None
 
 
 @pytest.mark.parametrize("command", [f"{CI} status", f"{CI} logs --lines 5", f"{CI}"])
@@ -81,7 +81,7 @@ def test_an_unrelated_bash_call_is_none_of_its_business(gate):
 
 def test_talking_about_the_command_is_not_running_it(gate):
     """A quoted mention — an echo, a commit message — is not a call."""
-    assert gate(f'echo "launch {CI} ship in the background"') is None
+    assert gate(f'echo "launch {CI} wait-ci in the background"') is None
 
 
 @pytest.mark.parametrize(
@@ -98,7 +98,7 @@ def test_talking_about_the_command_is_not_running_it(gate):
 )
 def test_a_shell_wrapped_call_does_not_slip_past_the_quotes(gate, wrapper):
     """`sh -c '…'` is a quoted span that IS the command — blanking it would leave the gate open."""
-    output = gate(wrapper.format(cmd=f"{CI} ship"))
+    output = gate(wrapper.format(cmd=f"{CI} wait-ci"))
     assert output is not None
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
 
@@ -110,27 +110,27 @@ def test_a_heredoc_mentioning_the_command_is_denied_too(gate):
     the line into a file" apart from "runs it" needs a real shell parser; until something needs
     that, a deny the agent can rephrase past beats a gate with a hole in it.
     """
-    output = gate(f"cat <<'EOF' > notes.md\nlaunch {CI} ship in the background\nEOF")
+    output = gate(f"cat <<'EOF' > notes.md\nlaunch {CI} wait-ci in the background\nEOF")
     assert output is not None
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_a_blocking_verb_anywhere_in_a_chain_is_still_denied(gate):
     """`&&`-chaining is the obvious way around a command-prefix match, so it is matched per call."""
-    output = gate(f"git push && {CI} wait")
+    output = gate(f"git push && {CI} wait-ci")
     assert output is not None
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_a_shell_ampersand_is_not_the_background_this_means(gate):
     """A detached shell job loses its output and has to be polled; the harness flag does not."""
-    output = gate(f"{CI} ship &")
+    output = gate(f"{CI} wait-ci &")
     assert output is not None
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_another_tool_is_left_alone(gate):
-    assert gate(f"{CI} ship", tool="Read") is None
+    assert gate(f"{CI} wait-ci", tool="Read") is None
 
 
 # The loop an agent actually armed — a variant of Monitor's own tool-description example.
@@ -146,7 +146,7 @@ def test_a_hand_rolled_ci_poll_is_sent_to_the_script(gate, tool):
     assert output is not None
     payload = output["hookSpecificOutput"]
     assert payload["permissionDecision"] == "deny"
-    assert "ci.py ship" in payload["permissionDecisionReason"]
+    assert "ci.py wait-ci" in payload["permissionDecisionReason"]
 
 
 def test_the_backgrounded_poll_is_still_a_poll(gate):
@@ -160,7 +160,7 @@ def test_a_monitor_over_ci_status_is_a_poll_too(gate):
     output = gate(f"{CI} status", tool="Monitor")
     assert output is not None
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "ci.py ship" in output["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "ci.py wait-ci" in output["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 def test_a_monitor_over_anything_else_is_left_alone(gate):
@@ -182,4 +182,4 @@ def test_one_reading_of_the_checks_stays_foreground(gate):
 
 def test_wrong_event_is_silent(gate):
     """The hooks in this plugin do not answer each other's events, whatever ends up wired to them."""
-    assert gate(f"{CI} ship", event="PostToolUse") is None
+    assert gate(f"{CI} wait-ci", event="PostToolUse") is None

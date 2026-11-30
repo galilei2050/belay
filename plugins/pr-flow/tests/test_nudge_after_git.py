@@ -112,7 +112,7 @@ def test_push_without_a_pr_points_at_the_skill(bash, repo):
     nudge = context(bash("git push", repo, gh_mode="none"))
     assert "pr-flow:pr-description" in nudge
     assert "no open PR" in nudge
-    assert "ci.py ship" in nudge
+    assert "ci.py wait-ci" in nudge
     assert "run_in_background" in nudge
     assert "metrics" in nudge
 
@@ -121,7 +121,7 @@ def test_push_with_an_open_pr_asks_to_refresh_the_body(bash, repo):
     nudge = context(bash("git push", repo, gh_mode="open"))
     assert "PR #12" in nudge
     assert "gh pr edit 12" in nudge
-    assert "ci.py ship" in nudge
+    assert "ci.py wait-ci" in nudge
     assert "run_in_background" in nudge
     assert "metrics" in nudge
 
@@ -135,7 +135,7 @@ def test_push_to_a_draft_says_no_ci_ran_and_how_to_start_it(bash, repo):
     assert "PR #12" in nudge
     assert "is a draft" in nudge
     assert "gh pr ready 12" in nudge
-    assert "ci.py ship" in nudge
+    assert "ci.py wait-ci" in nudge
 
 
 def test_commit_on_a_branch_with_a_draft_is_silent(bash, repo):

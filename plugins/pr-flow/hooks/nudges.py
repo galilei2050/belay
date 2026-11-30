@@ -17,28 +17,28 @@ SKILL = "pr-flow:pr-description"
 # from a subdirectory. The agent must be able to paste the line as-is.
 CI = f"python3 {Path(__file__).resolve().parent.parent / 'scripts' / 'ci.py'}"
 
-# `ship`'s own three stage caps (900 + 3600 + 1800) plus slack. Named in the launch line because a
-# detached Bash call that carries no bound of its own gets one imposed — 1800s, by the `acl-hook`
-# plugin, where that is also the documented way to opt out — and 1800s is less than the merge stage
-# alone may take, so the wait would be killed mid-poll with no verdict.
-SHIP_BUDGET_S = 6600
+# Each verb's own cap (`DEFAULT_*_S` in `scripts/ci.py`: 900/3600/1800) plus slack. A detached call
+# with no bound of its own is capped at 1800s by `acl-hook` — less than the merge wait alone may
+# take — so every launch line carries one.
+WAIT_CI_BUDGET_S = 1200
+WAIT_MERGE_BUDGET_S = 3900
+WAIT_DEPLOY_BUDGET_S = 2100
 
-# The one line every nudge ends on. `ship` is the whole arc — checks, then the merge, then the
-# deploy — in a single process, and it is named as a background launch because the alternative is
-# what agents actually do: block the session on a foreground wait, or give up and report a pushed
-# branch as done.
+# A push leaves CI as the only wait with an answer to give, so it is the only one launched here: a
+# wait that also covered the merge would not return until a human merged. Later steps are named
+# so the arc is known; each verb's own verdict names the next launch.
 CHAIN = (
-    f"`timeout -v {SHIP_BUDGET_S} {CI} ship` is that whole arc in one call — it blocks on the "
-    "checks, then on the merge, then on whatever ships the merge (GitHub Actions runs and Cloud "
-    "Build builds alike), and stops at the first stage that is not green. Launch it with Bash "
-    "`run_in_background: true` and carry on talking: the harness re-invokes you when it exits, so "
-    "waiting costs the conversation nothing and there is no reason to sit in a foreground wait or "
-    "a `sleep` loop. Keep the `timeout -v` prefix — with `acl-hook` installed, a detached command "
-    "with no bound of its own gets capped at 30 minutes, which is less than the merge alone is "
-    "allowed to take, so the wait would die mid-poll. When it comes back green, one thing is "
-    "still unread — the service's own "
-    "logs and metrics for real traffic. A finished deploy says the deploy ran, not that the change "
-    "works. Do not stop before that."
+    f"`timeout -v {WAIT_CI_BUDGET_S} {CI} wait-ci` blocks on the checks and prints the verdict "
+    "(and the failing log when red). Launch it with Bash `run_in_background: true` and carry on "
+    "talking: the harness re-invokes you when it exits, so waiting costs the conversation nothing "
+    "and there is no reason to sit in a foreground wait or a `sleep` loop. Keep the `timeout -v` "
+    "prefix — with `acl-hook` installed, a detached command with no bound of its own gets capped "
+    "at 30 minutes. Green CI is not the end: the PR then needs the user's merge (tell them it is "
+    f"ready, and launch `timeout -v {WAIT_MERGE_BUDGET_S} {CI} wait-merge`), and once it is merged "
+    f"`timeout -v {WAIT_DEPLOY_BUDGET_S} {CI} wait-deploy` blocks on what ships it (GitHub Actions "
+    "runs and Cloud Build builds alike). A finished deploy says the deploy ran, not that the "
+    "change works: the service's own logs and metrics for real traffic are still unread. Do not "
+    "stop before that."
 )
 
 NUDGES = {
