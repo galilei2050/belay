@@ -613,9 +613,19 @@ def cmd_wait_ci(args: argparse.Namespace) -> int:
     if not await_checks(args.branch):
         sys.stdout.write(NO_CHECKS.format(waited=f" after {APPEAR_S:.0f}s of asking") + "\n")
         return EXIT_UNKNOWN
-    if not watch(args.branch, args.timeout):
-        sys.stdout.write(f"Still running after {args.timeout:.0f}s — reporting the state as it stands.\n")
-    return cmd_logs(args)
+    deadline = time.monotonic() + args.timeout
+    # `gh --watch` returns once the checks it saw at launch conclude, so a run registered after it
+    # started is not among them. Observed: a draft marked ready — the draft's skipped run ended the
+    # watch while the real run was still pending, and the verdict came back PENDING.
+    while True:
+        concluded = watch(args.branch, max(deadline - time.monotonic(), 0))
+        checks = fetch_checks(args.branch)
+        if not concluded:
+            sys.stdout.write(f"Still running after {args.timeout:.0f}s — reporting the state as it stands.\n")
+            break
+        if not any(check.bucket == "pending" for check in checks):
+            break
+    return report_with_logs(checks, args.lines)
 
 
 def cmd_wait_merge(args: argparse.Namespace) -> int:

@@ -28,7 +28,9 @@ GH_STUB = """#!/bin/sh
 echo "$*" >> "$FAKE_GH_LOG"
 case "$1 $2" in
   "pr checks")
-    if [ "$(grep -c '^pr checks' "$FAKE_GH_LOG")" -gt 1 ] && [ -n "$FAKE_GH_JSON2" ]; then
+    if [ "$(grep -c '^pr checks' "$FAKE_GH_LOG")" -gt 3 ] && [ -n "$FAKE_GH_JSON3" ]; then
+      printf '%s' "$FAKE_GH_JSON3"
+    elif [ "$(grep -c '^pr checks' "$FAKE_GH_LOG")" -gt 1 ] && [ -n "$FAKE_GH_JSON2" ]; then
       printf '%s' "$FAKE_GH_JSON2"
     else
       printf '%s' "$FAKE_GH_JSON"
@@ -171,6 +173,7 @@ def ci(tmp_path):
         gcloud=True,
         checks=(),
         checks_then=(),
+        checks_last=(),
         exit_code=0,
         run_log="",
         pull="",
@@ -195,6 +198,7 @@ def ci(tmp_path):
             "PATH": path(with_gcloud=gcloud),
             "FAKE_GH_JSON": json.dumps(list(checks)),
             "FAKE_GH_JSON2": json.dumps(list(checks_then)) if checks_then else "",
+            "FAKE_GH_JSON3": json.dumps(list(checks_last)) if checks_last else "",
             "FAKE_GH_EXIT": str(exit_code),
             "FAKE_GH_RUN_LOG": run_log,
             "FAKE_GH_LOG": str(log),
@@ -273,6 +277,16 @@ def test_wait_blocks_in_gh_rather_than_polling(ci):
     _, _, calls = ci("wait-ci", checks=[check("test", "pass")])
     assert any("--watch" in call for call in calls)
     assert sum(1 for call in calls if call.startswith("pr checks") and "--watch" not in call) == 2
+
+
+def test_wait_ci_watches_again_while_a_later_run_is_still_pending(ci):
+    """Observed on a draft marked ready: the draft's skipped run ended `gh --watch` while the real
+    run was still pending — one watch reported PENDING for a run that was about to go green."""
+    pending = [check("test", "skipping"), check("lint", "pending")]
+    code, out, calls = ci("wait-ci", checks=pending, checks_then=pending, checks_last=[check("lint", "pass")])
+    assert code == 0
+    assert "GREEN" in out
+    assert sum(1 for call in calls if "--watch" in call) == 2
 
 
 def test_wait_keeps_asking_while_the_run_has_not_registered_yet(ci):
