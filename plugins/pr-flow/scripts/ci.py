@@ -8,28 +8,27 @@ failure. Left to improvise, an agent either polls `gh pr checks` in a wait loop 
 log into its context — and usually skips the step entirely and calls a branch done on a green
 push.
 
-So: six verbs, each ending in a statement the agent can act on.
+So: five verbs, each ending in a statement the agent can act on.
 
 * `status` — every check, one line each, plus a verdict. One `gh` call.
-* `wait`   — waits for the run to register, then blocks in `gh`'s own watch until it concludes
-             (hard cap: `--timeout`), then prints the verdict and, when red, the failing log. Not
-             a poll loop: one call that returns when there is something to say.
-* `logs`   — the failing steps only, tail-trimmed, per run.
-* `merged` — blocks until the PR leaves OPEN, then says what shipped and what to watch next.
-* `deploy` — blocks on everything the merge commit set off — GitHub Actions runs and Cloud Build
-             builds alike — judged and log-trimmed exactly like the PR's checks.
-* `ship`   — `wait`, `merged` and `deploy` in order, in one process.
+* `wait-ci`     — waits for the run to register, then blocks in `gh`'s own watch until it
+                  concludes (hard cap: `--timeout`), then prints the verdict and, when red, the
+                  failing log. Not a poll loop: one call that returns when there is something to say.
+* `logs`        — the failing steps only, tail-trimmed, per run.
+* `wait-merge`  — blocks until the PR leaves OPEN, then says what merged and what to watch next.
+* `wait-deploy` — blocks on everything the merge commit set off — GitHub Actions runs and Cloud
+                  Build builds alike — judged and log-trimmed exactly like the PR's checks.
 
-The last three exist because green CI is where an agent stops, and a green branch is not a shipped
-change. The chain is CI → merge → deploy → the service's own metrics, and each verb ends by
+The waiting verbs exist because green CI is where an agent stops, and a green branch is not a
+shipped change. The chain is CI → merge → deploy → the service's own metrics, and each verb ends by
 naming the next link so the agent does not mistake a passing signal for a working system.
 
-Every waiting verb is meant to be launched in the background — Claude Code's Bash
-`run_in_background: true` — and `ship` exists for exactly that. A branch takes tens of minutes to
-reach production and the session must not be frozen for any of them: one backgrounded `ship`
-after a push carries the branch from a pushed commit to a live change and re-invokes the agent
-once, with the whole story. A foreground wait buys nothing, and a hand-rolled `sleep` loop around
-`status` costs the user the conversation as well as the API quota.
+Each waiting verb is launched on its own, in the background — Claude Code's Bash
+`run_in_background: true` — and only when its step is the one the branch is at: the harness
+re-invokes the agent when the process exits, so a verb that also waited on the next step (a merge
+only a human can do) would hold back the news of the step before it for as long as that takes. A
+foreground wait buys nothing, and a hand-rolled `sleep` loop around `status` costs the user the
+conversation as well as the API quota.
 
 Exit codes are the summary, so a caller can branch without parsing prose: 0 green, 1 red,
 2 still pending, 3 nothing to report on (no PR, no checks, no `gh`).
@@ -66,7 +65,7 @@ GH_TIMEOUT_S = 60
 DEFAULT_LOG_LINES = 60
 # `gh`'s own default; low values just burn API quota against a run that takes minutes.
 WATCH_INTERVAL_S = 15
-# GitHub offers no watch for a merge, so `merged` is the one verb that really polls. Five minutes
+# GitHub offers no watch for a merge, so `wait-merge` is the one verb that really polls. Five minutes
 # is a reviewer's clock, not a machine's: the merge is a human decision, and a tighter loop only
 # spends API quota on an answer that changes once.
 MERGE_POLL_S = 300
@@ -75,10 +74,13 @@ MERGE_POLL_S = 300
 DEFAULT_MERGE_WAIT_S = 3600
 # A deploy workflow that has not concluded in this long is an incident, not a slow build.
 DEFAULT_DEPLOY_WAIT_S = 1800
+# Every launch line this script hands off carries `timeout -v` past the verb's own cap: `acl-hook`
+# caps a detached command with no bound of its own at 30 minutes, less than the merge wait.
+LAUNCH_SLACK_S = 300
 # How long to keep asking for something a push or a merge just set off before believing it does
 # not exist. Both ends of the flow need it, and both were observed failing without it: `gh pr
 # checks` answers "no checks reported on this branch" for the first seconds after a push, and a
-# Cloud Build trigger takes seconds to create the build for a merge — while `wait` and `deploy`
+# Cloud Build trigger takes seconds to create the build for a merge — while `wait-ci` and `wait-deploy`
 # are launched the instant the push and the merge land. Without the window the first reports a
 # branch nothing runs on, the second a commit nothing deploys. Read from the environment so it
 # can be exercised without a two-minute test, the way `branch_state.py` takes its `gh` timeout.
@@ -124,9 +126,9 @@ _BUILD_STATUSES = {
 EXIT_GREEN, EXIT_RED, EXIT_PENDING, EXIT_UNKNOWN = 0, 1, 2, 3
 
 # The verbs that block, as opposed to `status` and `logs`, which answer in one call. Named here
-# because `hooks/require_background.py` denies exactly these in the foreground, and a fifth
+# because `hooks/require_background.py` denies exactly these in the foreground, and a further
 # waiting verb added without the hook knowing would be a wait the gate lets through.
-BLOCKING_VERBS = ("wait", "merged", "deploy", "ship")
+BLOCKING_VERBS = ("wait-ci", "wait-merge", "wait-deploy")
 
 # How this script was invoked, so every "run this next" sentence is a line the agent can paste.
 ME = f"python3 {sys.argv[0]}"
@@ -260,7 +262,7 @@ def fetch_builds(commit: str, region: str) -> list[Check]:
 
     No builds is a real answer here — most repos deploy from Actions — so a machine without
     `gcloud` and a commit nothing built both return an empty list rather than a verdict, and
-    `cmd_deploy` is the single place that decides what "nothing anywhere" means. A `gcloud` that
+    `cmd_wait_deploy` is the single place that decides what "nothing anywhere" means. A `gcloud` that
     *failed* is not that answer: it raises `UnreadableError`.
     """
     if not GCLOUD or not region:
@@ -311,7 +313,7 @@ def fetch_checks(branch: str) -> list[Check]:
 
     An empty list is what `gh` answered, not a verdict — no PR, no checks configured, a run that
     has not registered, an unauthenticated `gh` all land here. The callers decide: `status` and
-    `logs` report it immediately, `wait` keeps asking for `APPEAR_S` first.
+    `logs` report it immediately, `wait-ci` keeps asking for `APPEAR_S` first.
     """
     target = (branch,) if branch else ()
     result = run_gh("pr", "checks", *target, "--json", "name,bucket,state,workflow,link", timeout=GH_TIMEOUT_S)
@@ -323,9 +325,9 @@ def fetch_checks(branch: str) -> list[Check]:
 def await_checks(branch: str) -> list[Check]:
     """The branch's checks, re-asked until they show up or `APPEAR_S` runs out.
 
-    `wait` is launched the moment a push lands — that is what the nudge and the command file both
+    `wait-ci` is launched the moment a push lands — that is what the nudge and the command file both
     say to do — and for the first seconds after a push `gh pr checks` reports none, because the
-    run has not registered yet. Observed on this repo: a `wait` fired right after `git push` exits
+    run has not registered yet. Observed on this repo: a `wait-ci` fired right after `git push` exits
     3 with "no checks reported on this branch" while the run it was waiting for was about to
     start. So an empty answer is re-asked before it is believed.
     """
@@ -361,26 +363,29 @@ class Advice(NamedTuple):
 
 CHECK_ADVICE = Advice(
     red="Read the failure: `{me} logs`, fix it, push again.",
-    pending="Block on it: `{me} wait`.",
+    pending=f"Block on it: `timeout -v {DEFAULT_WAIT_S + LAUNCH_SLACK_S} {{me}} wait-ci`, in the background.",
     nothing_passed=(
         "Nothing actually ran. Find out why every check was skipped or cancelled before trusting this branch."
     ),
     # The whole point of the verb: green CI is the middle of the flow, and this is where an agent
     # otherwise reports the work as finished.
     green=(
-        "Green CI is a reviewable branch, not a shipped change: `{me} merged` blocks until the PR "
-        "leaves OPEN and `{me} deploy` blocks on what ships the merge. Launch them in the "
-        "background (Bash `run_in_background: true`) — or launch `{me} ship`, which is all three "
-        "stages in one backgroundable call."
+        "Green CI is a reviewable branch, not a shipped change. Tell the user the PR is ready to "
+        "merge — merging is theirs, not yours — and launch "
+        f"`timeout -v {DEFAULT_MERGE_WAIT_S + LAUNCH_SLACK_S} {{me}} wait-merge` in the background "
+        "(Bash `run_in_background: true`); it returns when the PR leaves OPEN."
     ),
 )
 
 DEPLOY_ADVICE = Advice(
-    red="The deploy failed — the merge never reached production. Read the log below, fix it, ship again.",
-    pending="Still rolling out: `{me} deploy` again to keep blocking on it, in the background.",
+    red="The deploy failed — the merge never reached production. Read the log below, fix it, push the fix.",
+    pending=(
+        f"Still rolling out: `timeout -v {DEFAULT_DEPLOY_WAIT_S + LAUNCH_SLACK_S} {{me}} wait-deploy` "
+        "again to keep blocking on it, in the background."
+    ),
     nothing_passed=(
         "Every run or build was cancelled or skipped, so nothing was deployed — a superseded "
-        "concurrency group or a path filter. The merge is in; the change is not live. Ship it."
+        "concurrency group or a path filter. The merge is in; the change is not live. Find out why and redeploy."
     ),
     green=(
         "The deploy workflow finished. That is not proof the service is healthy — read its own logs "
@@ -481,7 +486,8 @@ def report_merge(pr: PullRequest) -> int:
         return EXIT_RED
     sys.stdout.write(
         f"MERGED — PR #{pr.number} at {pr.merged_at}, merge commit {pr.merge_commit[:12]} ({pr.url}).\n"
-        f"Merged is not deployed: `{ME} deploy` blocks on the workflows that run for that commit, "
+        f"Merged is not deployed: `timeout -v {DEFAULT_DEPLOY_WAIT_S + LAUNCH_SLACK_S} {ME} wait-deploy` "
+        "blocks, in the background, on the workflows that run for that commit, "
         "and only after they are out do the service's own logs and metrics say whether the change "
         "works in production.\n"
     )
@@ -602,18 +608,28 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return report_with_logs(checks, args.lines)
 
 
-def cmd_wait(args: argparse.Namespace) -> int:
-    """`wait`: block until the run concludes, then report it — and its log when it went red."""
+def cmd_wait_ci(args: argparse.Namespace) -> int:
+    """`wait-ci`: block until the run concludes, then report it — and its log when it went red."""
     if not await_checks(args.branch):
         sys.stdout.write(NO_CHECKS.format(waited=f" after {APPEAR_S:.0f}s of asking") + "\n")
         return EXIT_UNKNOWN
-    if not watch(args.branch, args.timeout):
-        sys.stdout.write(f"Still running after {args.timeout:.0f}s — reporting the state as it stands.\n")
-    return cmd_logs(args)
+    deadline = time.monotonic() + args.timeout
+    # `gh --watch` returns once the checks it saw at launch conclude, so a run registered after it
+    # started is not among them. Observed: a draft marked ready — the draft's skipped run ended the
+    # watch while the real run was still pending, and the verdict came back PENDING.
+    while True:
+        concluded = watch(args.branch, max(deadline - time.monotonic(), 0))
+        checks = fetch_checks(args.branch)
+        if not concluded:
+            sys.stdout.write(f"Still running after {args.timeout:.0f}s — reporting the state as it stands.\n")
+            break
+        if not any(check.bucket == "pending" for check in checks):
+            break
+    return report_with_logs(checks, args.lines)
 
 
-def cmd_merged(args: argparse.Namespace) -> int:
-    """`merged`: block until the PR leaves OPEN, re-asking on the poll interval."""
+def cmd_wait_merge(args: argparse.Namespace) -> int:
+    """`wait-merge`: block until the PR leaves OPEN, re-asking on the poll interval."""
     deadline = time.monotonic() + args.timeout
     while True:
         pr = fetch_pr(args.branch)
@@ -629,11 +645,14 @@ def cmd_merged(args: argparse.Namespace) -> int:
         time.sleep(min(args.interval, left))
 
 
-def cmd_deploy(args: argparse.Namespace) -> int:
-    """`deploy`: block on everything the merge commit set off, then judge it like checks."""
-    commit = fetch_pr(args.branch).merge_commit
+def cmd_wait_deploy(args: argparse.Namespace) -> int:
+    """`wait-deploy`: block on everything the merge commit set off, then judge it like checks."""
+    pr = fetch_pr(args.branch)
+    if pr.state == "CLOSED":
+        return report_merge(pr)  # red: no merge is coming, so "not merged yet" would be a lie
+    commit = pr.merge_commit
     if not commit:
-        sys.stdout.write("This PR has no merge commit — it is not merged yet. Run `merged` first.\n")
+        sys.stdout.write("This PR has no merge commit — it is not merged yet. Run `wait-merge` first.\n")
         return EXIT_PENDING
     region = builds_region(args.region)
     deployment = await_deploy(commit, region, timeout=args.timeout, interval=args.interval)
@@ -655,53 +674,20 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     return report_with_logs(deployment.targets, args.lines, DEPLOY_ADVICE)
 
 
-def cmd_ship(args: argparse.Namespace) -> int:
-    """`ship`: CI, then the merge, then the deploy — the whole arc in one process.
-
-    The verb `run_in_background` was waiting for. An agent that has just pushed needs all three
-    answers and needs none of them this second, so one launched process carries the branch to a
-    live change and comes back once, instead of three foreground waits with the session frozen
-    behind each. It stops at the first stage that is not green: there is nothing to watch
-    downstream of a red CI or a PR nobody merged.
-    """
-    stages = (
-        ("CI", cmd_wait, {"timeout": DEFAULT_WAIT_S}),
-        ("MERGE", cmd_merged, {"timeout": DEFAULT_MERGE_WAIT_S, "interval": MERGE_POLL_S}),
-        ("DEPLOY", cmd_deploy, {"timeout": DEFAULT_DEPLOY_WAIT_S, "interval": WATCH_INTERVAL_S, "region": args.region}),
-    )
-    for label, stage, flags in stages:
-        sys.stdout.write(f"\n── {label} ──\n")
-        try:
-            code = stage(argparse.Namespace(branch=args.branch, lines=args.lines, **flags))
-        except SystemExit as stop:
-            # A stage that exits (a `gh` or `gcloud` that could not answer at all) still has to say
-            # which stage the chain stopped at — a background `ship` whose only output is an exit
-            # code is the one thing this verb exists to avoid. A non-int code is a message, not a
-            # verdict, so it keeps its own path out.
-            if not isinstance(stop.code, int):
-                raise
-            code = stop.code
-        if code != EXIT_GREEN:
-            sys.stdout.write(f"\nChain stopped at {label} — nothing after it has happened yet.\n")
-            return code
-    return EXIT_GREEN
-
-
-# Every verb, and the only place a verb becomes reachable. A fifth blocking verb has to land here
+# Every verb, and the only place a verb becomes reachable. A new blocking verb has to land here
 # to work at all, and a test reads this table against `BLOCKING_VERBS` — so it cannot be added
 # without the foreground gate in `hooks/require_background.py` learning about it.
 VERBS = {
     "status": cmd_status,
     "logs": cmd_logs,
-    "wait": cmd_wait,
-    "merged": cmd_merged,
-    "deploy": cmd_deploy,
-    "ship": cmd_ship,
+    "wait-ci": cmd_wait_ci,
+    "wait-merge": cmd_wait_merge,
+    "wait-deploy": cmd_wait_deploy,
 }
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    """The six verbs and their flags.
+    """The five verbs and their flags.
 
     The shared flags hang off each verb rather than off the top level, so `ci.py logs --lines 5`
     — the order anyone actually types — parses. A bare `ci.py` means `status`.
@@ -716,24 +702,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("status", parents=[common], help="print every check and a verdict")
     sub.add_parser("logs", parents=[common], help="print the verdict plus the failing steps' log")
-    waiting = sub.add_parser("wait", parents=[common], help="block until the checks conclude, then report")
+    waiting = sub.add_parser("wait-ci", parents=[common], help="block until the checks conclude, then report")
     waiting.add_argument("--timeout", type=float, default=DEFAULT_WAIT_S, help="seconds to wait before reporting")
-    merged = sub.add_parser("merged", parents=[common], help="block until the PR is merged or closed")
-    merged.add_argument("--timeout", type=float, default=DEFAULT_MERGE_WAIT_S, help="seconds to wait before reporting")
-    merged.add_argument("--interval", type=float, default=MERGE_POLL_S, help="seconds between merge checks")
-    deploy = sub.add_parser("deploy", parents=[common], help="block on whatever ships the merge commit")
+    merge = sub.add_parser("wait-merge", parents=[common], help="block until the PR is merged or closed")
+    merge.add_argument("--timeout", type=float, default=DEFAULT_MERGE_WAIT_S, help="seconds to wait before reporting")
+    merge.add_argument("--interval", type=float, default=MERGE_POLL_S, help="seconds between merge checks")
+    deploy = sub.add_parser("wait-deploy", parents=[common], help="block on whatever ships the merge commit")
     deploy.add_argument("--timeout", type=float, default=DEFAULT_DEPLOY_WAIT_S, help="seconds to wait before reporting")
     deploy.add_argument("--interval", type=float, default=WATCH_INTERVAL_S, help="seconds between deploy re-checks")
     deploy.add_argument("--region", default="", help="Cloud Build region (default: gcloud's own)")
-    ship = sub.add_parser("ship", parents=[common], help="CI, then the merge, then the deploy, in one call")
-    ship.add_argument("--region", default="", help="Cloud Build region (default: gcloud's own)")
     return parser.parse_args(argv or ["status"])
 
 
 def main(argv: list[str]) -> int:
     """Entry point: dispatch the verb, return its exit code."""
-    # `ship` runs in the background with stdout in a file, where Python block-buffers: every stage
-    # header and verdict would sit unseen for the hour the MERGE stage can wait.
+    # A waiting verb runs in the background with stdout in a file, where Python block-buffers: its
+    # progress lines would sit unseen for as long as it waits.
     cast("io.TextIOWrapper", sys.stdout).reconfigure(line_buffering=True)
     args = parse_args(argv)
     return VERBS[args.command](args)

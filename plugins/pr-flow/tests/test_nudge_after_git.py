@@ -1,5 +1,20 @@
 """What the PostToolUse nudge says after a git command — and, more often, when it says nothing."""
 
+import importlib.util
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent.parent / "scripts" / "ci.py"
+
+
+def wait_ci_launch_line() -> str:
+    """The bounded `wait-ci` launch, priced from the script's own cap — the nudge copies that sum."""
+    spec = importlib.util.spec_from_file_location("ci_module", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return f"timeout -v {script.DEFAULT_WAIT_S + script.LAUNCH_SLACK_S} python3 {SCRIPT.resolve()} wait-ci"
+
 
 def context(output):
     """The nudge text a PostToolUse output carries."""
@@ -112,7 +127,8 @@ def test_push_without_a_pr_points_at_the_skill(bash, repo):
     nudge = context(bash("git push", repo, gh_mode="none"))
     assert "pr-flow:pr-description" in nudge
     assert "no open PR" in nudge
-    assert "ci.py ship" in nudge
+    # Bounded: acl-hook cuts an unbounded detached command at 30 min.
+    assert wait_ci_launch_line() in nudge
     assert "run_in_background" in nudge
     assert "metrics" in nudge
 
@@ -121,7 +137,7 @@ def test_push_with_an_open_pr_asks_to_refresh_the_body(bash, repo):
     nudge = context(bash("git push", repo, gh_mode="open"))
     assert "PR #12" in nudge
     assert "gh pr edit 12" in nudge
-    assert "ci.py ship" in nudge
+    assert "ci.py wait-ci" in nudge
     assert "run_in_background" in nudge
     assert "metrics" in nudge
 
@@ -135,7 +151,7 @@ def test_push_to_a_draft_says_no_ci_ran_and_how_to_start_it(bash, repo):
     assert "PR #12" in nudge
     assert "is a draft" in nudge
     assert "gh pr ready 12" in nudge
-    assert "ci.py ship" in nudge
+    assert "ci.py wait-ci" in nudge
 
 
 def test_commit_on_a_branch_with_a_draft_is_silent(bash, repo):

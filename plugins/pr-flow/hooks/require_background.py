@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse hook: a blocking `ci.py` verb may only be launched in the background.
 
-`wait`, `merged`, `deploy` and `ship` block for as long as the branch takes to reach production —
+`wait-ci`, `wait-merge` and `wait-deploy` block for as long as the branch takes to reach production —
 minutes on the checks, up to an hour on a merge waiting for a reviewer. In a foreground Bash call
 the session is frozen for every one of those seconds: the user cannot ask anything, and the agent
 cannot do the work that never depended on the answer. Claude Code already has the right mechanism
@@ -28,10 +28,10 @@ import re
 import sys
 
 from bash_command import blank_quotes, shell_bodies
-from nudges import CI, SHIP_BUDGET_S
+from nudges import CI, WAIT_CI_BUDGET_S
 
 # The verbs that block. `status` and `logs` return immediately, so they belong in the foreground.
-BLOCKING_VERBS = ("wait", "merged", "deploy", "ship")
+BLOCKING_VERBS = ("wait-ci", "wait-merge", "wait-deploy")
 
 # argparse puts the subcommand before its flags, so the verb is the word right after the script.
 _CI_VERB_RE = re.compile(rf"\bci\.py\s+({'|'.join(BLOCKING_VERBS)})(?![\w-])")
@@ -41,10 +41,10 @@ REASON = (
     "reviewer can be an hour — and in the foreground that is the whole session frozen: the user "
     "cannot ask anything and you cannot do the work that never needed the answer.\n\n"
     "Run the same command with Bash `run_in_background: true`, under its own bound: "
-    "`timeout -v 6600 <the command>`. The harness re-invokes you when it exits, so the wait costs "
-    "the conversation nothing, and `ship` is one launch for the whole arc (checks → merge → "
-    "deploy). Keep the prefix — with `acl-hook` installed, a detached command carrying no bound of "
-    "its own is capped at 1800s, which is less than the merge stage alone may take.\n\n"
+    "`timeout -v <seconds> <the command>`, a little over the verb's own cap. The harness "
+    "re-invokes you when it exits, so the wait costs the conversation nothing. Keep the prefix — "
+    "with `acl-hook` installed, a detached command carrying no bound of its own is capped at "
+    "1800s, which is less than `wait-merge` alone may take.\n\n"
     "Do not reach for a substitute instead: a `sleep`/`while` poll loop or a Monitor loop around "
     "`status` pays for the same answer twice and re-freezes the turn. Every wait here ends on its "
     "own — each verb caps itself — and `status` / `logs` stay foreground for a state you want now."
@@ -60,9 +60,9 @@ POLL_REASON = (
     "This polls CI by hand. Claude Code stops a loop like this for a permission prompt (it can't "
     "check `$(…)` / `{ …; }` groups), so in a background session the wait itself stalls on a human "
     "— and the answer is one notification, which is not what Monitor is for.\n\n"
-    f"Launch `timeout -v {SHIP_BUDGET_S} {CI} ship` with Bash `run_in_background: true` instead — "
-    "checks, then merge, then deploy, one process, one notification, only the failing log on red. "
-    f"For checks alone: `{CI} wait`, same way. `{CI} status` answers right now in the foreground."
+    f"Launch `timeout -v {WAIT_CI_BUDGET_S} {CI} wait-ci` with Bash `run_in_background: true` "
+    "instead — one process, one notification, only the failing log on red. "
+    f"`{CI} status` answers right now in the foreground."
 )
 
 

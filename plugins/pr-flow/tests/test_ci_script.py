@@ -21,14 +21,16 @@ SCRIPT = Path(__file__).parent.parent / "scripts" / "ci.py"
 LIVE_READ_S = 20
 
 # `gh` answers from FAKE_GH_JSON / FAKE_GH_EXIT, and appends its argv to FAKE_GH_LOG so a test can
-# assert which gh call the script actually made (a `wait` that never watches would pass otherwise).
+# assert which gh call the script actually made (a `wait-ci` that never watches would pass otherwise).
 # `pr view` answers FAKE_GH_PR_JSON, then FAKE_GH_PR_JSON2 on every later call, so a merge that
 # lands mid-poll can be played back without a test that sleeps.
 GH_STUB = """#!/bin/sh
 echo "$*" >> "$FAKE_GH_LOG"
 case "$1 $2" in
   "pr checks")
-    if [ "$(grep -c '^pr checks' "$FAKE_GH_LOG")" -gt 1 ] && [ -n "$FAKE_GH_JSON2" ]; then
+    if [ "$(grep -c '^pr checks' "$FAKE_GH_LOG")" -gt 3 ] && [ -n "$FAKE_GH_JSON3" ]; then
+      printf '%s' "$FAKE_GH_JSON3"
+    elif [ "$(grep -c '^pr checks' "$FAKE_GH_LOG")" -gt 1 ] && [ -n "$FAKE_GH_JSON2" ]; then
       printf '%s' "$FAKE_GH_JSON2"
     else
       printf '%s' "$FAKE_GH_JSON"
@@ -171,6 +173,7 @@ def ci(tmp_path):
         gcloud=True,
         checks=(),
         checks_then=(),
+        checks_last=(),
         exit_code=0,
         run_log="",
         pull="",
@@ -195,6 +198,7 @@ def ci(tmp_path):
             "PATH": path(with_gcloud=gcloud),
             "FAKE_GH_JSON": json.dumps(list(checks)),
             "FAKE_GH_JSON2": json.dumps(list(checks_then)) if checks_then else "",
+            "FAKE_GH_JSON3": json.dumps(list(checks_last)) if checks_last else "",
             "FAKE_GH_EXIT": str(exit_code),
             "FAKE_GH_RUN_LOG": run_log,
             "FAKE_GH_LOG": str(log),
@@ -239,6 +243,7 @@ def test_pending_is_its_own_exit_code(ci):
     code, out, _ = ci("status", checks=[check("test", "pending")], exit_code=8)
     assert code == 2
     assert "PENDING" in out
+    assert f"timeout -v 1200 python3 {SCRIPT} wait-ci" in out
 
 
 def test_gh_saying_nothing_is_not_reported_as_green(ci):
@@ -269,16 +274,26 @@ def test_logs_stays_quiet_about_logs_when_nothing_failed(ci):
 def test_wait_blocks_in_gh_rather_than_polling(ci):
     """The watch is one `gh` call. Around it: one read to confirm the checks exist, one after to
     report them — never a poll loop standing in for the watch."""
-    _, _, calls = ci("wait", checks=[check("test", "pass")])
+    _, _, calls = ci("wait-ci", checks=[check("test", "pass")])
     assert any("--watch" in call for call in calls)
     assert sum(1 for call in calls if call.startswith("pr checks") and "--watch" not in call) == 2
 
 
+def test_wait_ci_watches_again_while_a_later_run_is_still_pending(ci):
+    """Observed on a draft marked ready: the draft's skipped run ended `gh --watch` while the real
+    run was still pending — one watch reported PENDING for a run that was about to go green."""
+    pending = [check("test", "skipping"), check("lint", "pending")]
+    code, out, calls = ci("wait-ci", checks=pending, checks_then=pending, checks_last=[check("lint", "pass")])
+    assert code == 0
+    assert "GREEN" in out
+    assert sum(1 for call in calls if "--watch" in call) == 2
+
+
 def test_wait_keeps_asking_while_the_run_has_not_registered_yet(ci):
-    """Observed for real: `wait` fired the moment a push lands gets "no checks reported on this
+    """Observed for real: `wait-ci` fired the moment a push lands gets "no checks reported on this
     branch" from `gh`, seconds before the run it is waiting for appears. Exiting 3 there reports a
     branch nothing runs on."""
-    code, out, calls = ci("wait", checks=(), checks_then=[check("test", "pass")], appear=1)
+    code, out, calls = ci("wait-ci", checks=(), checks_then=[check("test", "pass")], appear=1)
     assert code == 0
     assert "GREEN" in out
     assert sum(1 for call in calls if call.startswith("pr checks") and "--watch" not in call) >= 2
@@ -286,7 +301,7 @@ def test_wait_keeps_asking_while_the_run_has_not_registered_yet(ci):
 
 def test_a_branch_that_really_has_no_checks_is_still_not_green(ci):
     """The window makes the answer slower, not softer: nothing after it is exit 3, never exit 0."""
-    code, out, _ = ci("wait", checks=(), appear=0)
+    code, out, _ = ci("wait-ci", checks=(), appear=0)
     assert code == 3
     assert "GREEN" not in out
     assert "no checks" in out
@@ -297,76 +312,85 @@ def test_a_named_branch_is_passed_through_to_gh(ci):
     assert any("feature-x" in call for call in calls)
 
 
-def test_green_checks_point_at_the_merge_watch(ci):
+def test_green_checks_hand_the_merge_to_the_user_and_point_at_the_merge_watch(ci):
     """Green CI is where an agent stops, so the green verdict itself has to name the next link."""
     _, out, _ = ci("status", checks=[check("test", "pass")])
-    assert "merged" in out
+    # Bounded past the merge wait's hour: acl-hook cuts an unbounded detached command at 30 min.
+    assert f"timeout -v 3900 python3 {SCRIPT} wait-merge" in out
 
 
-def test_ship_prints_each_stage_while_it_is_still_waiting(ci):
-    """Observed for real: `ship` in the background with stdout in a file showed nothing for the
-    hour MERGE waits — block-buffered output reaches the file only when the process exits."""
-    code, out, _ = ci("ship", checks=[check("test", "pass")], pull=pr("OPEN"), stop_after="── MERGE ──")
-    assert code < 0  # killed while still polling the merge, not exited on its own
-    assert "GREEN" in out
-    assert "── MERGE ──" in out
+def test_a_waiting_verb_prints_while_it_is_still_waiting(ci):
+    """Observed for real: a backgrounded verb with stdout in a file showed nothing until it exited,
+    because block-buffered output reaches the file only then."""
+    args = ("wait-deploy", "--timeout", "600", "--interval", "600")
+    code, out, _ = ci(*args, pull=pr("MERGED"), runs=(), builds_exit=1, stop_after="re-asking")
+    assert code < 0  # killed while still waiting, not exited on its own
+    assert "re-asking" in out
 
 
-def test_merged_reports_the_merge_commit_and_the_deploy_as_the_next_step(ci):
-    code, out, _ = ci("merged", pull=pr("MERGED"))
+def test_wait_merge_reports_the_merge_commit_and_the_deploy_as_the_next_step(ci):
+    code, out, _ = ci("wait-merge", pull=pr("MERGED"))
     assert code == 0
     assert "MERGED" in out
     assert "abcdef123456 " in out  # trimmed to 12 chars, not the whole 40-char oid
-    assert "deploy" in out
+    assert f"timeout -v 2100 python3 {SCRIPT} wait-deploy" in out
 
 
-def test_merged_keeps_asking_until_the_pr_leaves_open(ci):
+def test_wait_merge_keeps_asking_until_the_pr_leaves_open(ci):
     """The one verb that really polls: an open PR is re-read, not reported as a verdict."""
-    code, out, calls = ci("merged", "--interval", "0", pull=pr("OPEN"), pull_then=pr("MERGED"))
+    code, out, calls = ci("wait-merge", "--interval", "0", pull=pr("OPEN"), pull_then=pr("MERGED"))
     assert code == 0
     assert "MERGED" in out
     assert sum(1 for call in calls if call.startswith("pr view")) == 2
 
 
 def test_a_pr_still_open_at_the_timeout_is_pending_not_shipped(ci):
-    code, out, _ = ci("merged", "--timeout", "0", pull=pr("OPEN"))
+    code, out, _ = ci("wait-merge", "--timeout", "0", pull=pr("OPEN"))
     assert code == 2
     assert "OPEN" in out
     assert "MERGED" not in out
 
 
 def test_a_closed_pr_is_red(ci):
-    code, out, _ = ci("merged", "--timeout", "0", pull=pr("CLOSED"))
+    code, out, _ = ci("wait-merge", "--timeout", "0", pull=pr("CLOSED"))
     assert code == 1
     assert "CLOSED" in out
 
 
 def test_gh_unable_to_read_the_pr_is_not_reported_as_unmerged(ci):
-    code, out, _ = ci("merged", "--timeout", "0", pull="", pr_exit=1)
+    code, out, _ = ci("wait-merge", "--timeout", "0", pull="", pr_exit=1)
     assert code == 3
     assert "MERGED" not in out
     assert "OPEN" not in out
 
 
-def test_deploy_watches_the_merge_commits_runs_and_judges_them(ci):
-    code, out, calls = ci("deploy", pull=pr("MERGED"), runs=[deploy_run("deploy", "success")])
+def test_wait_deploy_watches_the_merge_commits_runs_and_judges_them(ci):
+    code, out, calls = ci("wait-deploy", pull=pr("MERGED"), runs=[deploy_run("deploy", "success")])
     assert code == 0
     assert "GREEN" in out
     assert "metrics" in out
     assert any("run list --commit abcdef123456ffffffffffffffffffffffffffff" in call for call in calls)
 
 
+def test_deploy_of_a_pr_closed_without_merging_is_red_not_waiting_for_a_merge(ci):
+    code, out, _ = ci("wait-deploy", pull=pr("CLOSED"))
+    assert code == 1
+    assert "CLOSED" in out
+    assert "wait-merge" not in out
+
+
 def test_a_run_that_has_not_concluded_is_pending_not_shipped(ci):
     """A run with no conclusion is pending — the one input a bucket tally would read as green."""
-    code, out, _ = ci("deploy", "--timeout", "0", pull=pr("MERGED"), runs=[deploy_run("d", None, status="queued")])
+    code, out, _ = ci("wait-deploy", "--timeout", "0", pull=pr("MERGED"), runs=[deploy_run("d", None, status="queued")])
     assert code == 2
     assert "PENDING" in out
+    assert f"timeout -v 2100 python3 {SCRIPT} wait-deploy" in out
 
 
-def test_deploy_keeps_re_reading_until_the_run_concludes(ci):
+def test_wait_deploy_keeps_re_reading_until_the_run_concludes(ci):
     """The wait is a re-listing poll, so the verdict has to come from the later answer, not the first."""
     code, out, calls = ci(
-        "deploy",
+        "wait-deploy",
         "--interval",
         "0",
         pull=pr("MERGED"),
@@ -380,7 +404,7 @@ def test_deploy_keeps_re_reading_until_the_run_concludes(ci):
 
 def test_a_deploy_that_was_only_cancelled_or_skipped_is_not_reported_as_shipped(ci):
     """Nothing succeeded, so nothing is live — the one input where a bucket tally would read green."""
-    code, out, _ = ci("deploy", pull=pr("MERGED"), runs=[deploy_run("deploy", "cancelled")])
+    code, out, _ = ci("wait-deploy", pull=pr("MERGED"), runs=[deploy_run("deploy", "cancelled")])
     assert code == 1
     assert "NOT GREEN" in out
     assert "the change is not live" in out
@@ -388,7 +412,9 @@ def test_a_deploy_that_was_only_cancelled_or_skipped_is_not_reported_as_shipped(
 
 def test_a_failed_deploy_is_red_and_carries_its_log(ci):
     log = "\n".join(f"line {n}" for n in range(80))
-    code, out, _ = ci("deploy", "--lines", "3", pull=pr("MERGED"), runs=[deploy_run("deploy", "failure")], run_log=log)
+    code, out, _ = ci(
+        "wait-deploy", "--lines", "3", pull=pr("MERGED"), runs=[deploy_run("deploy", "failure")], run_log=log
+    )
     assert code == 1
     assert "RED" in out
     assert "line 79" in out
@@ -397,14 +423,14 @@ def test_a_failed_deploy_is_red_and_carries_its_log(ci):
 
 def test_gh_unable_to_list_the_runs_is_not_reported_as_a_repo_without_actions(ci):
     """An `gh` that failed says nothing about how the repo deploys, and its own error must survive."""
-    code, out, _ = ci("deploy", pull=pr("MERGED"), runs=(), runs_exit=1)
+    code, out, _ = ci("wait-deploy", pull=pr("MERGED"), runs=(), runs_exit=1)
     assert code == 3
     assert "ships some other way" not in out
 
 
 def test_a_repo_that_deploys_outside_both_systems_is_not_reported_as_shipped(ci):
     """And it says where it looked: an empty answer the reader cannot place is one they mis-trust."""
-    code, out, _ = ci("deploy", "--timeout", "0", pull=pr("MERGED"), runs=(), builds=())
+    code, out, _ = ci("wait-deploy", "--timeout", "0", pull=pr("MERGED"), runs=(), builds=())
     assert code == 3
     assert "GREEN" not in out
     assert "us-central1" in out
@@ -412,7 +438,7 @@ def test_a_repo_that_deploys_outside_both_systems_is_not_reported_as_shipped(ci)
 
 def test_a_cloud_build_deploy_is_judged_like_a_workflow_run(ci):
     """A repo that ships from Cloud Build and nothing else still gets a verdict, not a shrug."""
-    code, out, calls = ci("deploy", pull=pr("MERGED"), runs=(), builds=[cloud_build("SUCCESS")])
+    code, out, calls = ci("wait-deploy", pull=pr("MERGED"), runs=(), builds=[cloud_build("SUCCESS")])
     assert code == 0
     assert "GREEN" in out
     assert "backend-deployment" in out
@@ -422,7 +448,7 @@ def test_a_cloud_build_deploy_is_judged_like_a_workflow_run(ci):
 def test_a_running_cloud_build_keeps_the_deploy_pending_while_actions_is_already_green(ci):
     """The false green this exists to stop: Actions ran the tests, Cloud Build is still shipping."""
     code, out, _ = ci(
-        "deploy",
+        "wait-deploy",
         "--timeout",
         "0",
         pull=pr("MERGED"),
@@ -437,7 +463,13 @@ def test_a_failed_cloud_build_carries_its_log_from_cloud_logging(ci):
     """`gcloud builds log` crashes on some SDK installs, so the log comes from the build's log resource."""
     newest_first = "\n".join(f"line {n}" for n in reversed(range(80)))
     code, out, calls = ci(
-        "deploy", "--lines", "3", pull=pr("MERGED"), runs=(), builds=[cloud_build("FAILURE")], build_log=newest_first
+        "wait-deploy",
+        "--lines",
+        "3",
+        pull=pr("MERGED"),
+        runs=(),
+        builds=[cloud_build("FAILURE")],
+        build_log=newest_first,
     )
     assert code == 1
     assert "RED" in out
@@ -448,7 +480,9 @@ def test_a_failed_cloud_build_carries_its_log_from_cloud_logging(ci):
 
 
 def test_a_named_region_is_used_instead_of_asking_gcloud_for_one(ci):
-    _, _, calls = ci("deploy", "--region", "europe-west1", pull=pr("MERGED"), runs=(), builds=[cloud_build("SUCCESS")])
+    _, _, calls = ci(
+        "wait-deploy", "--region", "europe-west1", pull=pr("MERGED"), runs=(), builds=[cloud_build("SUCCESS")]
+    )
     assert any("builds list --region europe-west1" in call for call in calls)
     assert not any(call.startswith("gcloud config list") for call in calls)
 
@@ -456,7 +490,7 @@ def test_a_named_region_is_used_instead_of_asking_gcloud_for_one(ci):
 def test_a_gcloud_that_cannot_list_builds_is_not_a_green_verdict(ci):
     """One of the two systems that could ship the commit went unread, so GREEN is not available."""
     code, out, _ = ci(
-        "deploy",
+        "wait-deploy",
         "--timeout",
         "0",
         "--interval",
@@ -479,7 +513,7 @@ def test_a_deploy_is_not_green_until_cloud_build_has_had_time_to_create_its_buil
     would report a deploy that does not exist as finished.
     """
     code, out, calls = ci(
-        "deploy",
+        "wait-deploy",
         "--interval",
         "0",
         pull=pr("MERGED"),
@@ -497,7 +531,7 @@ def test_a_failed_deploy_is_final_without_waiting_out_the_window(ci):
     """The other half of the rule: nothing appearing later turns a failed deploy green, so a red
     verdict is handed back on the first listing rather than after the grace window."""
     code, out, calls = ci(
-        "deploy",
+        "wait-deploy",
         "--interval",
         "0",
         pull=pr("MERGED"),
@@ -513,7 +547,7 @@ def test_a_failed_deploy_is_final_without_waiting_out_the_window(ci):
 def test_a_listing_that_never_answers_is_not_reported_as_nothing_deploying(ci):
     """ "I could not look" and "nothing ships this commit" are different answers, and the second one
     sends the agent chasing a region flag for a CLI that never spoke."""
-    code, out, _ = ci("deploy", "--timeout", "0", "--interval", "0", pull=pr("MERGED"), runs=(), builds_exit=1)
+    code, out, _ = ci("wait-deploy", "--timeout", "0", "--interval", "0", pull=pr("MERGED"), runs=(), builds_exit=1)
     assert code == 3
     assert "No listing" in out
     assert "Nothing deploys" not in out
@@ -525,7 +559,7 @@ def test_a_listing_that_never_answers_is_not_reported_as_nothing_deploying(ci):
 )
 def test_no_build_outcome_short_of_success_is_reported_as_shipped(ci, status, expected, verdict_word):
     """Each of these reads as shipped under a bucket table that maps it wrong, and none of them is."""
-    code, out, _ = ci("deploy", "--timeout", "0", pull=pr("MERGED"), runs=(), builds=[cloud_build(status)])
+    code, out, _ = ci("wait-deploy", "--timeout", "0", pull=pr("MERGED"), runs=(), builds=[cloud_build(status)])
     assert code == expected
     assert verdict_word in out
 
@@ -537,7 +571,7 @@ def test_no_build_outcome_short_of_success_is_reported_as_shipped(ci, status, ex
 def test_the_region_falls_back_from_builds_to_compute_to_global(ci, configured, compute, expected):
     """gcloud's own build region first, the machine's compute region next, gcloud's default last."""
     _, _, calls = ci(
-        "deploy",
+        "wait-deploy",
         "--timeout",
         "0",
         pull=pr("MERGED"),
@@ -552,30 +586,16 @@ def test_the_region_falls_back_from_builds_to_compute_to_global(ci, configured, 
 def test_without_gcloud_the_report_does_not_name_a_region_nobody_queried(ci):
     """`--region` is not a search: with no gcloud on PATH nothing was asked, and saying so is the answer."""
     code, out, calls = ci(
-        "deploy", "--region", "us-central1", "--timeout", "0", pull=pr("MERGED"), runs=(), gcloud=False
+        "wait-deploy", "--region", "us-central1", "--timeout", "0", pull=pr("MERGED"), runs=(), gcloud=False
     )
     assert code == 3
     assert "us-central1" not in out
     assert not any(call.startswith("gcloud") for call in calls)
 
 
-def test_ship_runs_the_whole_arc_in_one_call(ci):
-    code, out, _ = ci("ship", checks=[check("test", "pass")], pull=pr("MERGED"), runs=[deploy_run("deploy", "success")])
-    assert code == 0
-    assert [line.strip(" ─") for line in out.splitlines() if line.startswith("── ")] == ["CI", "MERGE", "DEPLOY"]
-
-
-def test_ship_stops_at_the_first_stage_that_is_not_green(ci):
-    """Nothing downstream of a red CI has happened, so nothing downstream of it may be reported."""
-    code, out, _ = ci("ship", checks=[check("test", "fail")], exit_code=1, pull=pr("MERGED"))
-    assert code == 1
-    assert "Chain stopped at CI" in out
-    assert "MERGE" not in out
-
-
-def test_deploy_refuses_to_guess_a_commit_for_an_unmerged_pr(ci):
+def test_wait_deploy_refuses_to_guess_a_commit_for_an_unmerged_pr(ci):
     """Not merged yet is "not ready", not "I could not look" — the codes have to tell them apart."""
-    code, out, _ = ci("deploy", pull=pr("OPEN"))
+    code, out, _ = ci("wait-deploy", pull=pr("OPEN"))
     assert code == 2
     assert "not merged" in out
 

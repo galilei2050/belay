@@ -9,7 +9,7 @@ whether the change actually works.
 | Component | Event | What happens |
 |---|---|---|
 | `hooks/nudge_after_git.py` | `PostToolUse` on Bash | After a real `git commit` / `git push`, states what the branch still owes: push it, open a PR, or refresh the PR body this push just made stale. |
-| `hooks/require_background.py` | `PreToolUse` on Bash, Monitor | Denies a blocking `ci.py` verb (`wait`, `merged`, `deploy`, `ship`) unless the Bash call sets `run_in_background: true`, and says to relaunch it that way. `status` / `logs` answer immediately and pass. Also denies a hand-rolled CI poll — any Monitor over `gh pr checks` / `gh run watch|view|list` / `ci.py status`, or a Bash `while`/`until` around them — and names `ci.py ship` instead: Monitor's own docs teach that loop, and its `$(…)` / `{ …; }` trip Claude Code's built-in permission prompt, stalling a background session. |
+| `hooks/require_background.py` | `PreToolUse` on Bash, Monitor | Denies a blocking `ci.py` verb (`wait-ci`, `wait-merge`, `wait-deploy`) unless the Bash call sets `run_in_background: true`, and says to relaunch it that way. `status` / `logs` answer immediately and pass. Also denies a hand-rolled CI poll — any Monitor over `gh pr checks` / `gh run watch|view|list` / `ci.py status`, or a Bash `while`/`until` around them — and names `ci.py wait-ci` instead: Monitor's own docs teach that loop, and its `$(…)` / `{ …; }` trip Claude Code's built-in permission prompt, stalling a background session. |
 | `hooks/pr_body_gate.py` | `PreToolUse` on Bash | Denies `gh pr create` / `gh pr edit` when the `--body-file` has no comparison table or mermaid diagram, narrates the diff as a list of symbols, or is dense with inline code outside its Checks section. The reason quotes the offending bullets and says how to rewrite them. A body passed any other way than a file is denied too, and so is a `gh pr create` without `--draft`: the PR stays a draft while the agent keeps pushing, and `gh pr ready` starts the one CI run that decides the merge. Once the body passes, Sonnet judges the `--title` (`hooks/title_judge.py`, about a second) and a title only the code can decode is denied with a rewrite. |
 | `skills/pr-description` | Skill | Writes the body: the failure with its measured numbers, a before/after table or a mermaid diagram, the decisions made, what was verified. `/pr-flow:pr` runs the whole sequence by hand. |
 | `scripts/ci.py` | Script | Takes the branch's CI to a verdict — every check on one line, a bounded blocking wait, only the failing steps' log — then the PR to merged and the merge commit to deployed, in GitHub Actions or Cloud Build. Meant to be launched in the background. `/pr-flow:ci` runs it; the push nudge points at it. |
@@ -33,53 +33,45 @@ The body rules are mechanical; the title is not, so once the body passes, Sonnet
 
 ## Watching the branch, in the background
 
+One verb per step, each launched under Bash `run_in_background: true` when the branch reaches that
+step, and each wrapped in its own `timeout -v` — a detached command without a bound is capped at
+1800s (by `acl-hook`, if installed), and `wait-merge` alone may take twice that:
+
 ```
-timeout -v 6600 python3 scripts/ci.py ship   # the whole arc: checks → merge → deploy, one process
+timeout -v 1200 python3 scripts/ci.py wait-ci      # after a push: block until the checks conclude, then the verdict (+ log if red)
+timeout -v 3900 python3 scripts/ci.py wait-merge   # CI green, PR open: block until the PR leaves OPEN, re-checking every 5 minutes
+timeout -v 2100 python3 scripts/ci.py wait-deploy  # PR merged: block on whatever ships the merge commit, then judge it
+python3 scripts/ci.py status                       # every check, one line each, right now (foreground, like logs)
+python3 scripts/ci.py logs                         # the failing steps only, tail-trimmed (--lines N)
 ```
 
-That is the intended call, and it is intended to run under Bash `run_in_background: true`. The
-`timeout -v` prefix is its own bound: a detached command without one is capped at 1800s (by
-`acl-hook`, if installed), and the merge stage alone may take twice that. The
-three answers an agent needs after a push take tens of minutes to arrive and none of them are
-needed this second, so one launched process carries the branch from a pushed commit to a live
-change and re-invokes the agent once, with the whole story. A foreground wait freezes the session
+They are separate because the harness re-invokes the agent only when the process exits. A single
+process that also waited on the merge would hold back the CI verdict until a human merged — agents
+are denied `gh pr merge` — so the green verdict tells the user the PR is ready and launches
+`wait-merge`, and the merged verdict launches `wait-deploy`. A foreground wait freezes the session
 for the same answer; a `sleep`/`while`/Monitor loop pays for it twice.
-
-`ship` stops at the first stage that is not green — there is nothing to watch downstream of a red
-CI or a PR nobody merged — and the stage banners (`── CI ──`, `── MERGE ──`, `── DEPLOY ──`) make
-the transcript readable at a glance.
-
-Each stage is also its own verb, for when only one answer is wanted:
-
-```
-python3 scripts/ci.py status    # every check, one line each, right now (foreground, like logs)
-python3 scripts/ci.py wait      # block until the checks conclude, then the verdict (+ log if red)
-python3 scripts/ci.py logs      # the failing steps only, tail-trimmed (--lines N)
-python3 scripts/ci.py merged    # block until the PR leaves OPEN, re-checking every 5 minutes
-python3 scripts/ci.py deploy    # block on whatever ships the merge commit, then judge it
-```
 
 Exit codes are the summary: `0` green, `1` red, `2` still pending, `3` nothing to report on (no
 PR, no checks, `gh` could not answer — never reported as green).
 
-`wait` blocks inside `gh pr checks --watch`, so it is one call that returns when the answer
+`wait-ci` blocks inside `gh pr checks --watch`, so it is one call that returns when the answer
 changes — not a table redrawn into the agent's context on every refresh. It stops at `--timeout`
 (900s) and reports the state as it stands rather than waiting forever. Before the watch it waits
 for the run to register: for the first seconds after a push `gh` reports no checks at all, and
-`wait` is launched exactly then, so an empty answer is re-asked for `PR_FLOW_APPEAR_S` (120s)
+`wait-ci` is launched exactly then, so an empty answer is re-asked for `PR_FLOW_APPEAR_S` (120s)
 before it is believed. `logs` resolves each failing check's Actions run out of its URL and prints
 only the failed steps, last 60 lines per run, because that is where the traceback is.
 
 ## Past the green
 
 Green CI is where an agent reports the work as done, and at that moment nothing has shipped. So
-the green verdict itself names the merge, `merged` names the deploy, and `deploy` ends by pointing
+the green verdict itself names the merge, `wait-merge` names the deploy, and `wait-deploy` ends by pointing
 at the one thing this script cannot read: the service's own logs and metrics for real traffic.
 
-`merged` polls — GitHub has no watch for a merge — on a reviewer's clock rather than a machine's,
+`wait-merge` polls — GitHub has no watch for a merge — on a reviewer's clock rather than a machine's,
 and the sleep lives inside the script instead of in an agent's loop.
 
-`deploy` watches **both** systems that can ship a merge commit:
+`wait-deploy` watches **both** systems that can ship a merge commit:
 
 - **GitHub Actions** — the runs of the merge commit, from `gh run list --commit`.
 - **Google Cloud Build** — the builds whose `COMMIT_SHA` substitution is that commit, in the
@@ -119,7 +111,7 @@ span *is* the command, so it is read, not skipped.
 ```
 
 Requires `git`, and `gh` (authenticated) for anything PR-related. `gcloud` (authenticated, with
-the Cloud Build API enabled) only if the repo deploys from Cloud Build — without it `deploy` reads
+the Cloud Build API enabled) only if the repo deploys from Cloud Build — without it `wait-deploy` reads
 GitHub Actions alone, and an empty answer says so.
 
 ## Draft first
