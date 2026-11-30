@@ -300,7 +300,8 @@ def test_a_named_branch_is_passed_through_to_gh(ci):
 def test_green_checks_hand_the_merge_to_the_user_and_point_at_the_merge_watch(ci):
     """Green CI is where an agent stops, so the green verdict itself has to name the next link."""
     _, out, _ = ci("status", checks=[check("test", "pass")])
-    assert "wait-merge" in out
+    # Bounded past the merge wait's hour: acl-hook cuts an unbounded detached command at 30 min.
+    assert f"timeout -v 3900 python3 {SCRIPT} wait-merge" in out
 
 
 def test_a_waiting_verb_prints_while_it_is_still_waiting(ci):
@@ -317,7 +318,7 @@ def test_wait_merge_reports_the_merge_commit_and_the_deploy_as_the_next_step(ci)
     assert code == 0
     assert "MERGED" in out
     assert "abcdef123456 " in out  # trimmed to 12 chars, not the whole 40-char oid
-    assert "wait-deploy" in out
+    assert f"timeout -v 2100 python3 {SCRIPT} wait-deploy" in out
 
 
 def test_wait_merge_keeps_asking_until_the_pr_leaves_open(ci):

@@ -74,6 +74,9 @@ MERGE_POLL_S = 300
 DEFAULT_MERGE_WAIT_S = 3600
 # A deploy workflow that has not concluded in this long is an incident, not a slow build.
 DEFAULT_DEPLOY_WAIT_S = 1800
+# Every launch line this script hands off carries `timeout -v` past the verb's own cap: `acl-hook`
+# caps a detached command with no bound of its own at 30 minutes, less than the merge wait.
+LAUNCH_SLACK_S = 300
 # How long to keep asking for something a push or a merge just set off before believing it does
 # not exist. Both ends of the flow need it, and both were observed failing without it: `gh pr
 # checks` answers "no checks reported on this branch" for the first seconds after a push, and a
@@ -360,7 +363,7 @@ class Advice(NamedTuple):
 
 CHECK_ADVICE = Advice(
     red="Read the failure: `{me} logs`, fix it, push again.",
-    pending="Block on it: `{me} wait-ci`.",
+    pending=f"Block on it: `timeout -v {DEFAULT_WAIT_S + LAUNCH_SLACK_S} {{me}} wait-ci`, in the background.",
     nothing_passed=(
         "Nothing actually ran. Find out why every check was skipped or cancelled before trusting this branch."
     ),
@@ -368,14 +371,18 @@ CHECK_ADVICE = Advice(
     # otherwise reports the work as finished.
     green=(
         "Green CI is a reviewable branch, not a shipped change. Tell the user the PR is ready to "
-        "merge — merging is theirs, not yours — and launch `{me} wait-merge` in the background "
+        "merge — merging is theirs, not yours — and launch "
+        f"`timeout -v {DEFAULT_MERGE_WAIT_S + LAUNCH_SLACK_S} {{me}} wait-merge` in the background "
         "(Bash `run_in_background: true`); it returns when the PR leaves OPEN."
     ),
 )
 
 DEPLOY_ADVICE = Advice(
     red="The deploy failed — the merge never reached production. Read the log below, fix it, push the fix.",
-    pending="Still rolling out: `{me} wait-deploy` again to keep blocking on it, in the background.",
+    pending=(
+        f"Still rolling out: `timeout -v {DEFAULT_DEPLOY_WAIT_S + LAUNCH_SLACK_S} {{me}} wait-deploy` "
+        "again to keep blocking on it, in the background."
+    ),
     nothing_passed=(
         "Every run or build was cancelled or skipped, so nothing was deployed — a superseded "
         "concurrency group or a path filter. The merge is in; the change is not live. Find out why and redeploy."
@@ -479,7 +486,8 @@ def report_merge(pr: PullRequest) -> int:
         return EXIT_RED
     sys.stdout.write(
         f"MERGED — PR #{pr.number} at {pr.merged_at}, merge commit {pr.merge_commit[:12]} ({pr.url}).\n"
-        f"Merged is not deployed: `{ME} wait-deploy` blocks on the workflows that run for that commit, "
+        f"Merged is not deployed: `timeout -v {DEFAULT_DEPLOY_WAIT_S + LAUNCH_SLACK_S} {ME} wait-deploy` "
+        "blocks, in the background, on the workflows that run for that commit, "
         "and only after they are out do the service's own logs and metrics say whether the change "
         "works in production.\n"
     )
