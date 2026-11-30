@@ -239,6 +239,7 @@ def test_pending_is_its_own_exit_code(ci):
     code, out, _ = ci("status", checks=[check("test", "pending")], exit_code=8)
     assert code == 2
     assert "PENDING" in out
+    assert f"timeout -v 1200 python3 {SCRIPT} wait-ci" in out
 
 
 def test_gh_saying_nothing_is_not_reported_as_green(ci):
@@ -357,11 +358,19 @@ def test_wait_deploy_watches_the_merge_commits_runs_and_judges_them(ci):
     assert any("run list --commit abcdef123456ffffffffffffffffffffffffffff" in call for call in calls)
 
 
+def test_deploy_of_a_pr_closed_without_merging_is_red_not_waiting_for_a_merge(ci):
+    code, out, _ = ci("wait-deploy", pull=pr("CLOSED"))
+    assert code == 1
+    assert "CLOSED" in out
+    assert "wait-merge" not in out
+
+
 def test_a_run_that_has_not_concluded_is_pending_not_shipped(ci):
     """A run with no conclusion is pending — the one input a bucket tally would read as green."""
     code, out, _ = ci("wait-deploy", "--timeout", "0", pull=pr("MERGED"), runs=[deploy_run("d", None, status="queued")])
     assert code == 2
     assert "PENDING" in out
+    assert f"timeout -v 2100 python3 {SCRIPT} wait-deploy" in out
 
 
 def test_wait_deploy_keeps_re_reading_until_the_run_concludes(ci):

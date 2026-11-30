@@ -262,7 +262,7 @@ def fetch_builds(commit: str, region: str) -> list[Check]:
 
     No builds is a real answer here — most repos deploy from Actions — so a machine without
     `gcloud` and a commit nothing built both return an empty list rather than a verdict, and
-    `cmd_deploy` is the single place that decides what "nothing anywhere" means. A `gcloud` that
+    `cmd_wait_deploy` is the single place that decides what "nothing anywhere" means. A `gcloud` that
     *failed* is not that answer: it raises `UnreadableError`.
     """
     if not GCLOUD or not region:
@@ -637,7 +637,10 @@ def cmd_wait_merge(args: argparse.Namespace) -> int:
 
 def cmd_wait_deploy(args: argparse.Namespace) -> int:
     """`wait-deploy`: block on everything the merge commit set off, then judge it like checks."""
-    commit = fetch_pr(args.branch).merge_commit
+    pr = fetch_pr(args.branch)
+    if pr.state == "CLOSED":
+        return report_merge(pr)  # red: no merge is coming, so "not merged yet" would be a lie
+    commit = pr.merge_commit
     if not commit:
         sys.stdout.write("This PR has no merge commit — it is not merged yet. Run `wait-merge` first.\n")
         return EXIT_PENDING
@@ -661,7 +664,7 @@ def cmd_wait_deploy(args: argparse.Namespace) -> int:
     return report_with_logs(deployment.targets, args.lines, DEPLOY_ADVICE)
 
 
-# Every verb, and the only place a verb becomes reachable. A fifth blocking verb has to land here
+# Every verb, and the only place a verb becomes reachable. A new blocking verb has to land here
 # to work at all, and a test reads this table against `BLOCKING_VERBS` — so it cannot be added
 # without the foreground gate in `hooks/require_background.py` learning about it.
 VERBS = {

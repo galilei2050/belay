@@ -17,26 +17,22 @@ SKILL = "pr-flow:pr-description"
 # from a subdirectory. The agent must be able to paste the line as-is.
 CI = f"python3 {Path(__file__).resolve().parent.parent / 'scripts' / 'ci.py'}"
 
-# Each verb's own cap (`DEFAULT_*_S` in `scripts/ci.py`: 900/3600/1800) plus slack. A detached call
-# with no bound of its own is capped at 1800s by `acl-hook` — less than the merge wait alone may
-# take — so every launch line carries one.
+# `wait-ci`'s own cap plus slack — `DEFAULT_WAIT_S + LAUNCH_SLACK_S` in `scripts/ci.py`, copied
+# rather than imported because this runs on every Bash call; a test pins the two together.
 WAIT_CI_BUDGET_S = 1200
-WAIT_MERGE_BUDGET_S = 3900
-WAIT_DEPLOY_BUDGET_S = 2100
 
 # A push leaves CI as the only wait with an answer to give, so it is the only one launched here: a
-# wait that also covered the merge would not return until a human merged. Later steps are named
-# so the arc is known; each verb's own verdict names the next launch.
+# wait that also covered the merge would not return until a human merged. The later launch lines
+# belong to the verdicts, which print them bounded.
 CHAIN = (
     f"`timeout -v {WAIT_CI_BUDGET_S} {CI} wait-ci` blocks on the checks and prints the verdict "
     "(and the failing log when red). Launch it with Bash `run_in_background: true` and carry on "
     "talking: the harness re-invokes you when it exits, so waiting costs the conversation nothing "
     "and there is no reason to sit in a foreground wait or a `sleep` loop. Keep the `timeout -v` "
     "prefix — with `acl-hook` installed, a detached command with no bound of its own gets capped "
-    "at 30 minutes. Green CI is not the end: the PR then needs the user's merge (tell them it is "
-    f"ready, and launch `timeout -v {WAIT_MERGE_BUDGET_S} {CI} wait-merge`), and once it is merged "
-    f"`timeout -v {WAIT_DEPLOY_BUDGET_S} {CI} wait-deploy` blocks on what ships it (GitHub Actions "
-    "runs and Cloud Build builds alike). A finished deploy says the deploy ran, not that the "
+    "at 30 minutes. Green CI is not the end: the PR then needs the user's merge, and the merge "
+    "needs its deploy — the green verdict prints the `wait-merge` launch line, and the merged "
+    "verdict prints `wait-deploy`'s. A finished deploy says the deploy ran, not that the "
     "change works: the service's own logs and metrics for real traffic are still unread. Do not "
     "stop before that."
 )

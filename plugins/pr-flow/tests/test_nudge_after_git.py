@@ -1,5 +1,20 @@
 """What the PostToolUse nudge says after a git command — and, more often, when it says nothing."""
 
+import importlib.util
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent.parent / "scripts" / "ci.py"
+
+
+def wait_ci_launch_line() -> str:
+    """The bounded `wait-ci` launch, priced from the script's own cap — the nudge copies that sum."""
+    spec = importlib.util.spec_from_file_location("ci_module", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return f"timeout -v {script.DEFAULT_WAIT_S + script.LAUNCH_SLACK_S} python3 {SCRIPT.resolve()} wait-ci"
+
 
 def context(output):
     """The nudge text a PostToolUse output carries."""
@@ -112,7 +127,8 @@ def test_push_without_a_pr_points_at_the_skill(bash, repo):
     nudge = context(bash("git push", repo, gh_mode="none"))
     assert "pr-flow:pr-description" in nudge
     assert "no open PR" in nudge
-    assert "ci.py wait-ci" in nudge
+    # Bounded: acl-hook cuts an unbounded detached command at 30 min.
+    assert wait_ci_launch_line() in nudge
     assert "run_in_background" in nudge
     assert "metrics" in nudge
 
