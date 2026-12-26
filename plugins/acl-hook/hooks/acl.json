@@ -1200,6 +1200,13 @@
         ],
         "decision": "allow",
         "reason": ""
+      },
+      {
+        "args": [
+          "list-timers"
+        ],
+        "decision": "allow",
+        "reason": ""
       }
     ],
     "default": "ask",
@@ -1823,6 +1830,148 @@
   "zcat": {
     "rules": [],
     "default": "allow"
+  },
+  "zgrep": {
+    "rules": [
+      {
+        "fn": "any_path_under_git",
+        "decision": "deny",
+        "reason": "Reading `.git/` is off-limits — inspect git state with `git` commands (status/log/show/diff/cat-file), not by reading internal files."
+      },
+      {
+        "args_contain": [
+          ".env*"
+        ],
+        "decision": "deny",
+        "reason": "Env files blocked"
+      }
+    ],
+    "default": "allow"
+  },
+  "strings": {
+    "rules": [
+      {
+        "fn": "any_path_under_git",
+        "decision": "deny",
+        "reason": "Reading `.git/` is off-limits — inspect git state with `git` commands (status/log/show/diff/cat-file), not by reading internal files."
+      },
+      {
+        "args_contain": [
+          ".env*"
+        ],
+        "decision": "deny",
+        "reason": "Env files blocked"
+      }
+    ],
+    "default": "allow"
+  },
+  "zstdcat": {
+    "rules": [
+      {
+        "fn": "any_path_under_git",
+        "decision": "deny",
+        "reason": "Reading `.git/` is off-limits — inspect git state with `git` commands (status/log/show/diff/cat-file), not by reading internal files."
+      },
+      {
+        "args_contain": [
+          ".env*"
+        ],
+        "decision": "deny",
+        "reason": "Env files blocked"
+      },
+      {
+        "args_contain": [
+          "-?*"
+        ],
+        "decision": "deny",
+        "reason": "zstdcat is allowed without options only: `-o` and `--output-dir-*` override stdout and write files. Use plain `zstdcat <file>` and pipe it (`| grep …`, `| head`)."
+      }
+    ],
+    "default": "allow"
+  },
+  "uname": {
+    "rules": [],
+    "default": "allow"
+  },
+  "lspci": {
+    "rules": [],
+    "default": "allow"
+  },
+  "lsusb": {
+    "rules": [],
+    "default": "allow"
+  },
+  "modinfo": {
+    "rules": [],
+    "default": "allow"
+  },
+  "pacman": {
+    "rules": [
+      {
+        "args_glob": "-Q*",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "-Si",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "-Si *",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "-Ss",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "-Ss *",
+        "decision": "allow",
+        "reason": ""
+      }
+    ],
+    "default": "deny",
+    "reason": "Only pacman queries are allowed: `pacman -Q…` (installed), `-Si <pkg>` / `-Ss <term>` (repositories). Installing, removing or syncing needs root, which the agent doesn't have — give the user the exact `sudo pacman …` command to run."
+  },
+  "rfkill": {
+    "rules": [
+      {
+        "args_glob": "",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "list",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "list *",
+        "decision": "allow",
+        "reason": ""
+      }
+    ],
+    "default": "ask",
+    "reason": "Blocking a radio cuts Wi-Fi/Bluetooth, possibly this session's own connection — confirm. To only read the state, use `rfkill list`."
+  },
+  "fwupdmgr": {
+    "rules": [
+      {
+        "args_glob": "get-updates",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "get-updates *",
+        "decision": "allow",
+        "reason": ""
+      }
+    ],
+    "default": "ask",
+    "reason": "fwupdmgr can flash firmware and reboot the machine — confirm. To only see available updates, use `fwupdmgr get-updates`."
   },
   "bash": {
     "rules": [],
