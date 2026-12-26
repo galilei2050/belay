@@ -1683,6 +1683,55 @@ def test_systemctl_restart_needs_confirmation(logger):
     assert decide("systemctl restart nginx", logger)[0] == "ask"
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pacman -Q",
+        "pacman -Qi linux-lts",
+        "pacman -Si linux-lts",
+        "pacman -Ss ath11k",
+        "uname -r",
+        "lspci -nnk",
+        "lsusb",
+        "modinfo ath11k",
+        "rfkill",
+        "rfkill list",
+        "fwupdmgr get-updates",
+        "systemctl list-timers --all --no-pager",
+        "zgrep ath11k /var/log/old.log.gz",
+        "strings /usr/bin/ls",
+        "zstdcat /var/lib/x.xml.zst | grep BIOS",
+    ],
+)
+def test_system_inspection_is_allowed(cmd, logger):
+    assert decide(cmd, logger)[0] == "allow"
+
+
+@pytest.mark.parametrize("cmd", ["pacman -S foo", "pacman -Syu", "pacman -R foo", "pacman -U x.zst", "pacman -Siy foo"])
+def test_pacman_mutations_are_denied(cmd, logger):
+    decision, reason = decide(cmd, logger)
+    assert decision == "deny"
+    assert "sudo pacman" in reason
+
+
+@pytest.mark.parametrize(
+    "cmd", ["rfkill block wifi", "rfkill block wifi list", "fwupdmgr update", "fwupdmgr install x.cab"]
+)
+def test_radio_and_firmware_changes_need_confirmation(cmd, logger):
+    assert decide(cmd, logger)[0] == "ask"
+
+
+@pytest.mark.parametrize("cmd", ["zstdcat a.zst -o app/main.py", "zstdcat -fo app/main.py a.zst"])
+def test_zstdcat_writing_a_file_is_denied(cmd, logger):
+    assert decide(cmd, logger)[0] == "deny"
+
+
+@pytest.mark.parametrize("reader", ["zgrep KEY", "strings", "zstdcat"])
+@pytest.mark.parametrize("path", [".env", ".git/config"])
+def test_passthrough_readers_keep_the_secret_guards(reader, path, logger):
+    assert decide(f"{reader} {path}", logger)[0] == "deny"
+
+
 # ── ACL config: the bundled table is read in place ───────────────────────────
 
 
