@@ -16,7 +16,9 @@ Two ways handing work to a subagent goes wrong, one plugin:
 The spawning agent is handed the budgets at spawn time, so it can size the slice to fit rather than
 discover the ceiling by hitting it — and with them, who owns a truncated result. The caller knew the
 ceiling before it chose the slice, so an agent that comes back half-done is a slicing miss; a caller
-that files it as the agent's failure cuts the next slice the same size.
+that files it as the agent's failure cuts the next slice the same size. The spawn-time rule is long
+gone from the caller's attention when the report lands, so `UserPromptSubmit`, which also fires when a
+background agent reports back, repeats it there: what was spent, and whether size or a stall ate it.
 
 Only ever emits `deny` or a bare `additionalContext` — never `allow`, so this hook can't override a
 sibling hook's verdict on the same call (same discipline as branch-guard-hook).
@@ -28,6 +30,7 @@ import json
 import re
 import sys
 import time
+from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -54,6 +57,9 @@ STATE_DIR = Path.home() / ".claude" / "state" / "delegation-hook"
 # Counters outlive the agent that wrote them (there is no end-of-agent hook to clean up), so a run
 # older than this is finished by definition and gets swept on the next agent's first call.
 STALE_AFTER_SECONDS = 24 * 60 * 60
+
+# The two frames a background agent's report arrives in: its hand-back, and the task notification.
+_REPORTING_AGENT = re.compile(r'<agent-message from="([^"]+)"|<task-id>([^<]+)</task-id>')
 
 _UNSAFE_IN_NAME = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -110,10 +116,15 @@ _MODEL_DENIED = (
     "which here is Fable, the most expensive tier; `fable` itself is not for subagents.\n" + _PICK_THE_MODEL
 )
 
+# The harness shows the caller only what goes through this tool; a final text message is dropped
+# with "no report was delivered". Blocking it hides both the partial answer and the reason for it.
+HANDBACK_TOOL = "SubagentHandback"
+
 _WRAP_UP = (
-    "every further tool call is blocked, and retrying will not unblock it. Write your final message "
-    "now: give the answer from what you already have, and state plainly which parts you did not get "
-    "to, so the caller can send a follow-up agent for exactly those."
+    f"every tool except `{HANDBACK_TOOL}` is now blocked, and retrying will not unblock it. Report "
+    f"now, through `{HANDBACK_TOOL}` if you have it, otherwise as your final message: give the answer "
+    "from what you already have, and list exactly which parts you did not get to, so the caller can "
+    "send a follow-up agent for those."
 )
 
 _CONTEXT_SPENT = f"Your context budget is spent ({CONTEXT_BUDGET // 1000}k tokens) — {_WRAP_UP}"
@@ -126,11 +137,16 @@ def _counter_path(agent_id: str) -> Path:
     return STATE_DIR / f"{_UNSAFE_IN_NAME.sub('_', agent_id)}.calls"
 
 
+def _cutoff_path(agent_id: str) -> Path:
+    """Where the verdict on a cut-off agent waits for its report."""
+    return _counter_path(agent_id).with_suffix(".cutoff")
+
+
 def _sweep_stale() -> None:
     cutoff = time.time() - STALE_AFTER_SECONDS
-    for counter in STATE_DIR.glob("*.calls"):
-        if counter.stat().st_mtime < cutoff:
-            counter.unlink(missing_ok=True)  # another agent sweeping the same dir may have won
+    for state in STATE_DIR.iterdir():
+        if state.stat().st_mtime < cutoff:
+            state.unlink(missing_ok=True)  # another agent sweeping the same dir may have won
 
 
 def _record(timestamp: float) -> bytes:
@@ -178,6 +194,57 @@ def record_call(agent_id: str) -> Spend:
     return Spend(used, float(record.decode("ascii")) - started)
 
 
+def longest_gap_seconds(agent_id: str) -> float:
+    """Longest pause between two consecutive tool calls of `agent_id`."""
+    # Sorted: concurrent hook processes can append their timestamps out of order.
+    stamps = sorted(float(stamp) for stamp in _counter_path(agent_id).read_text(encoding="ascii").split())
+    return max((after - before for before, after in pairwise(stamps)), default=0.0)
+
+
+def cutoff_notice(agent_id: str, spend: Spend, tokens: int, gap_seconds: float) -> str:
+    """The verdict on a cut-off agent, addressed to the agent that spawned it."""
+    stalled = tokens <= CONTEXT_BUDGET and gap_seconds > spend.elapsed_seconds / 2
+    if stalled:
+        cause = (
+            f"{gap_seconds / 60:.1f} of those minutes were one pause between two tool calls — a hung step, "
+            "or the agent sitting idle before a resume — so the size of the slice is not what ended it. "
+            "Send the unfinished part to a new agent, and have it avoid the step that hung."
+        )
+    else:
+        cause = (
+            "The slice you cut was too big for one agent: this is your slicing, not a failure of the agent "
+            "or the network. Split the unfinished part into smaller slices, one deliverable each, and "
+            "dispatch a new agent per slice — the same slice again ends the same way."
+        )
+    return (
+        f"Budget stop: agent {agent_id}, whose report just arrived, had its tools cut off at "
+        f"{tokens // 1000}k/{CONTEXT_BUDGET // 1000}k tokens of context and {spend.elapsed_seconds / 60:.1f}/"
+        f"{TIME_BUDGET_MINUTES} minutes, after {spend.used} tool calls, so its report may be partial. "
+        f"{cause} Don't resume this agent for more work: its budget stays spent and every tool but the "
+        "report is blocked. If the report leaves nothing undone, carry on."
+    )
+
+
+def record_cutoff(agent_id: str, spend: Spend, tokens: int) -> None:
+    """Keep the verdict from the first blocked call; retries and resumes would distort its numbers."""
+    path = _cutoff_path(agent_id)
+    if not path.exists():
+        path.write_text(cutoff_notice(agent_id, spend, tokens, longest_gap_seconds(agent_id)), encoding="utf-8")
+
+
+def take_cutoff_notices(prompt: str) -> list[str]:
+    """Verdicts on the cut-off agents reporting back in `prompt`, each returned once."""
+    notices = []
+    for agent_id in dict.fromkeys(m[1] or m[2] for m in _REPORTING_AGENT.finditer(prompt)):
+        path = _cutoff_path(agent_id)
+        if path.exists() and (notice := path.read_text(encoding="utf-8")):
+            notices.append(notice)
+            # Emptied, not deleted: the harness announces one report twice (the hand-back, then the
+            # task notification), and a deleted file would let a resumed agent record a second verdict.
+            path.write_text("", encoding="utf-8")
+    return notices
+
+
 def agent_transcript(data: dict[str, object], agent_id: str) -> Path:
     """The subagent's own transcript, which sits beside the parent session's `transcript_path`."""
     parent = Path(str(data["transcript_path"]))
@@ -186,7 +253,8 @@ def agent_transcript(data: dict[str, object], agent_id: str) -> Path:
 
 def context_tokens(transcript: Path) -> int:
     """Tokens the agent's latest model call carried; 0 before its first call is written."""
-    for line in reversed(transcript.read_text(encoding="utf-8").splitlines()):
+    # Not splitlines(): it also breaks on U+2028 and U+0085, which JSON leaves raw inside strings.
+    for line in reversed(transcript.read_text(encoding="utf-8").rstrip("\n").split("\n")):
         entry = json.loads(line)
         usage = entry["message"].get("usage") if entry.get("type") == "assistant" else None
         if usage:
@@ -255,7 +323,10 @@ def judge(data: dict[str, object]) -> Verdict:
 
     agent_id = data.get("agent_id")
     if isinstance(agent_id, str):  # absent in the main thread — the budgets are a subagent rule
-        elapsed = record_call(agent_id).elapsed_seconds
+        if data.get("tool_name") == HANDBACK_TOOL:
+            return Verdict(None, [])
+        spend = record_call(agent_id)
+        elapsed = spend.elapsed_seconds
         tokens = context_tokens(agent_transcript(data, agent_id))
         if tokens > CONTEXT_BUDGET:
             deny = _CONTEXT_SPENT
@@ -267,11 +338,13 @@ def judge(data: dict[str, object]) -> Verdict:
                 f"{elapsed / 60:.1f}/{TIME_BUDGET_MINUTES} minutes used. At either limit every tool "
                 "is blocked and you answer from what you have — stop widening the search, start writing."
             )
+        if deny in (_CONTEXT_SPENT, _TIME_SPENT):
+            record_cutoff(agent_id, spend, tokens)
     return Verdict(deny, context)
 
 
-def _emit(verdict: Verdict) -> None:
-    output: dict[str, object] = {"hookEventName": "PreToolUse"}
+def _emit(event: str, verdict: Verdict) -> None:
+    output: dict[str, object] = {"hookEventName": event}
     if verdict.deny is not None:
         output["permissionDecision"] = "deny"
         output["permissionDecisionReason"] = verdict.deny
@@ -283,8 +356,13 @@ def _emit(verdict: Verdict) -> None:
 
 
 def main() -> None:
-    """PreToolUse entry point: read the stdin payload, emit a deny, a context nudge, or nothing."""
-    _emit(judge(json.loads(sys.stdin.read())))
+    """Read the stdin payload; emit a deny, a context nudge, or nothing."""
+    data = json.loads(sys.stdin.read())
+    event = data["hook_event_name"]
+    if event == "UserPromptSubmit":
+        _emit(event, Verdict(None, take_cutoff_notices(data["prompt"])))
+    else:
+        _emit(event, judge(data))
 
 
 if __name__ == "__main__":
