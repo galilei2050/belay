@@ -1726,6 +1726,38 @@ def test_zstdcat_writing_a_file_is_denied(cmd, logger):
     assert decide(cmd, logger)[0] == "deny"
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pdftotext a.pdf -",
+        "pdftotext -layout -f 1 -l 3 '/home/u/my file.pdf' -",
+        "pdftotext -upw secret a.pdf -",
+        "pdftotext a.pdf - > .scratch/a.txt",
+        "pdftotext a.pdf - 2>/dev/null",
+        "pdftotext a.pdf - 2>&1",
+    ],
+)
+def test_pdftotext_to_stdout_is_allowed(cmd, logger):
+    assert decide(cmd, logger)[0] == "allow"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pdftotext a.pdf",
+        "pdftotext a.pdf 2>/dev/null",
+        "pdftotext a.pdf app/main.py",
+        "pdftotext -layout - app/main.py 2>/dev/null",
+        "pdftotext a.pdf app/main.py -upw -",
+        "pdftotext a.pdf app/main.py -upw - 2>/dev/null",
+    ],
+)
+def test_pdftotext_writing_a_file_is_denied(cmd, logger):
+    decision, reason = decide(cmd, logger)
+    assert decision == "deny"
+    assert "<file.pdf> -`" in reason
+
+
 @pytest.mark.parametrize("reader", ["zgrep KEY", "strings", "zstdcat"])
 @pytest.mark.parametrize("path", [".env", ".git/config"])
 def test_passthrough_readers_keep_the_secret_guards(reader, path, logger):
