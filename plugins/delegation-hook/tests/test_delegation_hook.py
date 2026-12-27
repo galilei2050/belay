@@ -52,8 +52,8 @@ def at_context(session, agent_id, tokens):
 
 
 def via_main(monkeypatch, capsys, **payload):
-    """Run the hook over a PreToolUse payload; returns the emitted hookSpecificOutput or None."""
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    """Run the hook over a payload, PreToolUse by default; returns the hookSpecificOutput or None."""
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"hook_event_name": "PreToolUse", **payload})))
     delegation_hook.main()
     out = capsys.readouterr().out
     return json.loads(out)["hookSpecificOutput"] if out.strip() else None
@@ -212,7 +212,7 @@ def test_context_past_the_budget_is_denied(monkeypatch, capsys, session):
     out = via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **payload)
     assert out["permissionDecision"] == "deny"
     assert "context budget is spent" in out["permissionDecisionReason"]
-    assert "Write your final message now" in out["permissionDecisionReason"]
+    assert "`SubagentHandback` is now blocked" in out["permissionDecisionReason"]
 
 
 def test_budget_is_per_agent(monkeypatch, capsys, session):
@@ -263,13 +263,88 @@ def test_call_past_the_time_budget_is_denied(monkeypatch, capsys, session):
     out = via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, 90_000))
     assert out["permissionDecision"] == "deny"
     assert "wall-clock budget is spent" in out["permissionDecisionReason"]
-    assert "Write your final message now" in out["permissionDecisionReason"]
+    assert "`SubagentHandback` is now blocked" in out["permissionDecisionReason"]
 
 
 def test_fresh_agent_is_nowhere_near_the_time_budget(monkeypatch, capsys, session):
     burn(SUBAGENT, 1)
     out = via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, 90_000))
     assert out is None
+
+
+# ── a cut-off agent's report reaches the caller, together with the verdict ────
+
+HANDBACK_FRAME = '<agent-message from="{}">\n[Subagent hand-back] ...\n  Not done: D, E.\n</agent-message>'
+NOTIFICATION_FRAME = "<task-notification>\n<task-id>{}</task-id>\n<status>completed</status>\n</task-notification>"
+
+
+def report_arrives(monkeypatch, capsys, agent_id, frame=HANDBACK_FRAME):
+    """The caller's UserPromptSubmit for `agent_id`'s report; returns the injected context or None."""
+    out = via_main(monkeypatch, capsys, hook_event_name="UserPromptSubmit", prompt=frame.format(agent_id))
+    if out is None:
+        return None
+    assert out["hookEventName"] == "UserPromptSubmit"
+    return out["additionalContext"]
+
+
+def test_a_spent_agent_can_still_hand_back_its_report(monkeypatch, capsys, session):
+    """The harness drops a final text message, so a blocked hand-back loses the whole report."""
+    payload = at_context(session, SUBAGENT, CONTEXT_BUDGET + 1)
+    out = via_main(monkeypatch, capsys, tool_name="SubagentHandback", tool_input={"message": "Not done: D"}, **payload)
+    assert out is None
+
+
+@pytest.mark.parametrize("frame", [HANDBACK_FRAME, NOTIFICATION_FRAME])
+def test_context_stop_blames_the_slice(monkeypatch, capsys, session, frame):
+    via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, 380_000))
+    notice = report_arrives(monkeypatch, capsys, SUBAGENT, frame)
+    assert "380k/350k tokens" in notice
+    assert "your slicing" in notice
+
+
+def test_steady_work_past_the_time_budget_blames_the_slice(monkeypatch, capsys, session, state_dir):
+    state_dir.mkdir(parents=True)
+    now = time.time()
+    steady = b"".join(_record(now - minute * 60) for minute in range(TIME_BUDGET_MINUTES + 1, 0, -1))
+    delegation_hook._counter_path(SUBAGENT).write_bytes(steady)
+    via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, 90_000))
+    assert "your slicing" in report_arrives(monkeypatch, capsys, SUBAGENT)
+
+
+def test_a_stall_does_not_blame_the_slice(monkeypatch, capsys, session):
+    """One 30-minute browser call is not an oversized slice, and re-slicing would not fix it."""
+    burn(SUBAGENT, 1)
+    backdate(SUBAGENT, 31 * 60)
+    via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, 90_000))
+    notice = report_arrives(monkeypatch, capsys, SUBAGENT)
+    assert "31.0 of those minutes were one pause" in notice
+    assert "your slicing" not in notice
+
+
+def test_verdict_is_delivered_once(monkeypatch, capsys, session):
+    """The harness announces one report twice: the hand-back, then the task notification."""
+    via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, 380_000))
+    assert report_arrives(monkeypatch, capsys, SUBAGENT) is not None
+    assert report_arrives(monkeypatch, capsys, SUBAGENT, NOTIFICATION_FRAME) is None
+
+
+def test_agent_that_was_never_blocked_brings_no_verdict(monkeypatch, capsys, session):
+    via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **at_context(session, SUBAGENT, CONTEXT_WARN_FROM))
+    assert report_arrives(monkeypatch, capsys, SUBAGENT) is None
+
+
+def test_a_typed_prompt_is_silent(monkeypatch, capsys):
+    assert via_main(monkeypatch, capsys, hook_event_name="UserPromptSubmit", prompt="fix the login bug") is None
+
+
+def test_transcript_with_a_raw_line_separator_is_still_measured(monkeypatch, capsys, session):
+    payload = at_context(session, SUBAGENT, CONTEXT_BUDGET + 1)
+    transcript = delegation_hook.agent_transcript(payload, SUBAGENT)
+    entry = {"type": "user", "message": {"role": "user", "content": "a\u2028b"}}
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    out = via_main(monkeypatch, capsys, tool_name="Read", tool_input={}, **payload)
+    assert out["permissionDecision"] == "deny"
 
 
 # ── the counter store ────────────────────────────────────────────────────────
