@@ -1869,6 +1869,32 @@
     ],
     "default": "allow"
   },
+  "pdftotext": {
+    "rules": [
+      {
+        "args_glob": "*-?pw -*",
+        "decision": "deny",
+        "reason": "The `-` after `-upw`/`-opw` is the password value, not the output, so pdftotext would write a file. Put the output last: `pdftotext -upw <password> <file.pdf> -`."
+      },
+      {
+        "args_glob": "* -",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "* - >*",
+        "decision": "allow",
+        "reason": ""
+      },
+      {
+        "args_glob": "* - [12]>*",
+        "decision": "allow",
+        "reason": ""
+      }
+    ],
+    "default": "deny",
+    "reason": "Without a final `-` pdftotext writes a .txt file, silently overwriting whatever is there. Print to stdout instead: `pdftotext [options] <file.pdf> -`, then pipe it (`| grep …`, `| head`) or redirect it (`> .scratch/out.txt`)."
+  },
   "zstdcat": {
     "rules": [
       {
