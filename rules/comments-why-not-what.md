@@ -1,3 +1,8 @@
+---
+paths:
+  - "**/*.{py,ts,tsx,js,jsx,go,rs,java,rb,php,c,cpp,h,hpp,cs,kt,swift,scala,sh,sql}"
+---
+
 A comment earns its place only by saying something the code cannot. Explain WHY, never WHAT. If a competent reader of this language could derive the comment by reading the line below it, delete the comment.
 
 Two tests before you keep any comment:
