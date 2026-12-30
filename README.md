@@ -46,7 +46,7 @@ ln -s ~/Projects/belay/rules ~/.claude/rules
 
 Rules can't be shipped as a plugin (plugin components are skills/agents/hooks/
 MCP/LSP/monitors), so they live here as a plain versioned directory. See
-[rules/README.md](rules/README.md).
+[docs/RULES.md](docs/RULES.md).
 
 ## Concept
 

@@ -1,5 +1,7 @@
 # CLAUDE.md — belay
 
+Updated: 2026-12-30
+
 Repo-wide invariants for the agent. This file is policy, not tutorial. For
 how-to detail, follow the links.
 
@@ -14,7 +16,17 @@ Authoring detail: `docs/AUTHORING.md`.
 (markdown, not a plugin — Claude Code can't ship rules via plugins). They're the
 soft context layer; the hook plugins are the hard enforcement layer for the same
 concerns (e.g. `no-shirk-hook` enforces `rules/finish-the-work.md`). Symlinked
-into `~/.claude/rules` to load machine-wide. See `rules/README.md`.
+into `~/.claude/rules` to load machine-wide. See `docs/RULES.md`.
+
+## Business decisions
+
+None at this level.
+
+## Technical decisions
+
+- **Rules ship as a symlinked directory** — Claude Code can't ship rules via plugins. Rejected: a rules plugin, unsupported.
+- **The rules index is `docs/RULES.md`** — every `.md` under `rules/` is loaded into context. Rejected: a README inside the rules directory, paid for in every session.
+- **`anon_lint.py` is a fork of `baski_lint`** — details below. Rejected: depending on baski, which pulls its runtime into a hooks repo.
 
 ## Before any commit: run `make ci`
 

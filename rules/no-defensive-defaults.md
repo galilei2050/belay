@@ -1,3 +1,8 @@
+---
+paths:
+  - "**/*.{py,ts,tsx,js,jsx,go,rs,java,rb,php,c,cpp,h,hpp,cs,kt,swift,scala,sh,sql}"
+---
+
 Don't write code that defends against states that cannot happen. Trust the types, the schema, the framework guarantees, and the checks already done earlier in the same function. Fail loud on the states that *can* happen — don't paper over them.
 
 Tell phrases — if you're about to write a check justified by any of these, stop and ask "can this state actually occur, given the types and the code above?":
